@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Tile statistik ringkasan dashboard (v0.23): permukaan sama dengan
+     kartu akun tapi tanpa garis tepi, radius sedikit lebih kecil
+     supaya 4 tile berjajar tetap terlihat ringan. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="@color/surface" />
+    <corners android:radius="14dp" />
+</shape>

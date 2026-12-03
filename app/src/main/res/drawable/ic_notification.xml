@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Ikon kecil notifikasi: huruf "M" putih tanpa latar, supaya
+     tampil sebagai siluet putih di bar notifikasi. Berbeda dari
+     ic_launcher_foreground yang punya latar gelap penuh. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:fillColor="#00000000"
+        android:pathData="M28,76 L28,34 L54,60 L80,34 L80,76" />
+</vector>
