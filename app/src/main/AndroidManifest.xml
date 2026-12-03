@@ -1,0 +1,131 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Download ke folder Downloads publik. Di Android 10+ (API 29+)
+         DownloadManager tidak butuh izin ini; hanya Android 9 (API 28,
+         minSdk aplikasi ini) yang minta izin runtime. -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+    <!-- Notifikasi "Muse selesai menjawab" (v0.14). Android 13+
+         butuh izin runtime — diminta saat aplikasi pertama dibuka;
+         kalau ditolak, aplikasi tetap jalan, cuma tidak ada notif. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application
+        android:name=".MuseApplication"
+        android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.MuseMultiAccount">
+
+        <!-- Launcher: proses utama. TIDAK BOLEH membuat WebView. -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Satu activity per akun = satu proses + satu data directory.
+             Jangan pakai activity-alias ke satu class yang sama:
+             REORDER_TO_FRONT mencocokkan "real activity", jadi alias
+             berbeda tetap dianggap satu activity dan tap akun lain
+             malah memajukan instance akun yang sudah kebuka. -->
+        <activity
+            android:name=".MuseDhyActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_dhy" />
+
+        <activity
+            android:name=".MuseElioActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_elio" />
+
+        <activity
+            android:name=".MuseMyonActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_myon" />
+
+        <activity
+            android:name=".MuseAcc04Activity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_04" />
+
+        <activity
+            android:name=".MuseAcc05Activity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_05" />
+
+        <activity
+            android:name=".MuseAcc06Activity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_06" />
+
+        <activity
+            android:name=".MuseAcc07Activity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_07" />
+
+        <activity
+            android:name=".MuseAcc08Activity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_08" />
+
+        <activity
+            android:name=".MuseAcc09Activity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_09" />
+
+        <activity
+            android:name=".MuseAcc10Activity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_10" />
+
+        <activity
+            android:name=".MuseAcc11Activity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_11" />
+
+        <activity
+            android:name=".MuseAcc12Activity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_12" />
+
+        <activity
+            android:name=".MuseAcc13Activity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_13" />
+
+        <activity
+            android:name=".MuseAcc14Activity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_14" />
+
+        <activity
+            android:name=".MuseAcc15Activity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_15" />
+
+    </application>
+
+</manifest>
