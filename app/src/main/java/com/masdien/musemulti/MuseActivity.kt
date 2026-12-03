@@ -1,0 +1,2140 @@
+package com.masdien.musemulti
+
+import android.annotation.SuppressLint
+import android.app.DownloadManager
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
+import android.util.Base64
+import android.view.Gravity
+import android.view.Menu
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.PopupMenu
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import java.io.File
+import kotlin.math.abs
+
+/**
+ * Satu WebView = satu akun. Activity ini selalu jalan di proses
+ * :acc_* (satu subclass per akun, masing-masing proses sendiri),
+ * jadi CookieManager di proses ini cuma melihat cookie akun ini saja.
+ *
+ * Suffix data directory sudah di-set di MuseApplication.onCreate()
+ * sebelum WebView pertama dibuat — jangan panggil
+ * WebView.setDataDirectorySuffix() lagi di sini.
+ *
+ * Tombol pill nama akun di pojok kanan atas membuka menu pindah akun
+ * tanpa kembali ke menu utama. Nama akun diatur manual oleh pengguna
+ * (saat tambah akun / long-press kartu di menu utama) — aplikasi
+ * tidak menebak nama dari sesi Muse (auto-detect dicabut di v0.8:
+ * terlalu rapuh, struktur halaman muse.ai tidak didokumentasikan).
+ * Tombolnya bisa DIGESER (drag) ke mana saja di layar; posisinya
+ * tersimpan (fraksi dari ukuran layar, jadi tetap proporsional walau
+ * layar diputar). Tap tanpa geser tetap membuka menu.
+ *
+ * Download: WebView bawaan tidak menangani download sendiri, jadi
+ * DownloadListener meneruskan file ke DownloadManager Android —
+ * tersimpan di folder Downloads publik, memakai cookie sesi akun
+ * yang sedang dibuka (tiap proses punya CookieManager sendiri).
+ *
+ * Notifikasi (v0.14): saat Muse selesai menjawab di akun ini,
+ * aplikasi menampilkan notifikasi dengan nama akun — ketuk untuk
+ * membuka sesi akun itu. Deteksi "selesai" mengawasi tombol Stop
+ * di halaman (best-effort, lihat NOTIFY_JS). Kalau sesi ini sedang
+ * dibuka, notif dilewati karena user sudah melihat jawabannya.
+ *
+ * Enter di keyboard = baris baru (v0.14; v0.11–v0.13 Enter malah
+ * mengirim pesan). Pesan dikirim lewat tombol kirim di layar.
+ */
+open class MuseActivity : AppCompatActivity() {
+
+    private lateinit var webView: WebView
+    private lateinit var switchButton: Button
+    private lateinit var rootLayout: FrameLayout
+
+    /** Status drag tombol switch (dipakai OnTouchListener). */
+    private var dragDownRawX = 0f
+    private var dragDownRawY = 0f
+    private var dragStartX = 0f
+    private var dragStartY = 0f
+    private var dragMoved = false
+
+    /** Download yang tertunda karena menunggu izin tulis (Android 9 saja). */
+    private var pendingDownload: DownloadRequest? = null
+
+    /** Callback file chooser yang menunggu hasil pemilih file. */
+    private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
+
+    /** True saat sesi ini sedang tampil di depan (dipakai NotifyBridge:
+     * kalau user sedang melihat sesi ini, tidak perlu notif). */
+    private var isForeground = false
+
+    /** True saat "Cek token" diminta dari dashboard tapi TOKEN_JS
+     * belum terpasang (halaman belum selesai dimuat) — diproses di
+     * onPageFinished (v0.24). */
+    private var tokenCheckPending = false
+
+    /** Hitungan retry pemanggil __museRequestTokenCheck (v0.25).
+     * evaluateJavascript jalan async, jadi panggilan langsung
+     * setelah inject TOKEN_JS bisa jadi no-op kalau fungsinya
+     * belum terdefinisi — tokenCheckPending sudah di-false-kan
+     * dan tidak ada yang mencoba lagi (bug v0.24). */
+    private var tokenCheckRetryCount = 0
+    /** True selama satu permintaan "Cek token" masih berjalan —
+     * dipakai watchdog 30 detik (v0.25). Diakses dari thread
+     * bridge juga, jadi volatile. */
+    @Volatile
+    private var tokenCheckActive = false
+    @Volatile
+    private var tokenCheckFound = false
+    private val tokenCheckHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var tokenCheckWatchdog: Runnable? = null
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        webView = WebView(this).apply {
+            settings.javaScriptEnabled = true // muse.ai butuh JS
+            settings.domStorageEnabled = true
+            settings.databaseEnabled = true
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView, url: String) {
+                    super.onPageFinished(view, url)
+                    // Status login terakhir diketahui (dashboard
+                    // v0.20): halaman login/auth berarti sesi mati;
+                    // halaman muse.ai lain berarti sesi masih hidup.
+                    // Heuristik URL saja — tidak menebak DOM.
+                    mySlotId()?.let { slotId ->
+                        val lower = url.lowercase()
+                        val onLoginPage = "login" in lower ||
+                            "signin" in lower ||
+                            "sign-in" in lower ||
+                            "/auth" in lower
+                        DashboardStore.setLoggedIn(this@MuseActivity, slotId, !onLoginPage)
+                    }
+                    // Enter di keyboard = baris baru (bukan kirim
+                    // pesan). Di-inject sekali per dokumen; listener-
+                    // nya menempel di document jadi tetap jalan
+                    // walau muse.ai pindah halaman ala SPA.
+                    view.evaluateJavascript(ENTER_NEWLINE_JS, null)
+                    // Penangkap klik link download blob: + pengirim isi
+                    // file ke aplikasi (lihat DOWNLOAD_BRIDGE_JS).
+                    view.evaluateJavascript(DOWNLOAD_BRIDGE_JS, null)
+                    // Pengawas jawaban Muse: saat Muse selesai
+                    // menjawab, bridge "MuseNotifyBridge" dipanggil
+                    // (lihat NOTIFY_JS).
+                    view.evaluateJavascript(NOTIFY_JS, null)
+                    // Pembaca meter token (v0.23): mencoba membaca
+                    // persen sisa + reset dari layar Usage — lihat
+                    // TOKEN_JS. Best-effort, diam kalau tidak ketemu.
+                    view.evaluateJavascript(TOKEN_JS, null)
+                    // "Cek token" dari dashboard (v0.24, diperkuat
+                    // v0.25, alur v0.28): TOKEN_JS mencoba Server
+                    // Action dulu (tanpa buka Settings), lalu fallback
+                    // memandu buka Settings → General. startTokenCheck()
+                    // menampilkan toast langsung + watchdog 45 detik,
+                    // dan memanggil TOKEN_JS dengan retry (v0.25).
+                    if (tokenCheckPending) {
+                        tokenCheckPending = false
+                        startTokenCheck()
+                    }
+                }
+            }
+            webChromeClient = object : WebChromeClient() {
+                // Tanpa ini, tap tombol + (attach file) di chat tidak
+                // menghasilkan apa-apa — WebView tidak membuka pemilih
+                // file sendiri.
+                override fun onShowFileChooser(
+                    view: WebView,
+                    filePathCallback: ValueCallback<Array<Uri>>,
+                    fileChooserParams: FileChooserParams,
+                ): Boolean {
+                    fileChooserCallback?.onReceiveValue(null)
+                    fileChooserCallback = filePathCallback
+                    val intent = fileChooserParams.createIntent().apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                    }
+                    return try {
+                        startActivityForResult(intent, FILE_CHOOSER_REQUEST)
+                        true
+                    } catch (_: Exception) {
+                        fileChooserCallback = null
+                        Toast.makeText(
+                            this@MuseActivity,
+                            "Tidak bisa membuka pemilih file",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                        false
+                    }
+                }
+            }
+            // Tanpa listener ini, tap link download di WebView tidak
+            // menghasilkan apa-apa — file tidak ke mana-mana.
+            setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+                onDownloadRequested(url, userAgent, contentDisposition, mimetype)
+            }
+            // Bridge untuk download blob:/data: — DownloadManager tidak
+            // bisa mengambil URL seperti itu, jadi isi file dikirim
+            // lewat sini sebagai base64 lalu disimpan ke Downloads.
+            addJavascriptInterface(DownloadBridge(), "MuseDownloadBridge")
+            // Bridge untuk notif "Muse selesai menjawab" (lihat
+            // NOTIFY_JS + NotifyBridge).
+            addJavascriptInterface(NotifyBridge(), "MuseNotifyBridge")
+            // Bridge untuk pembaca token (v0.23, lihat TOKEN_JS).
+            addJavascriptInterface(TokenBridge(), "MuseTokenBridge")
+            // Bridge deteksi akun (v0.28): nama akun terdeteksi +
+            // status sesi (lihat TOKEN_JS + AccountBridge).
+            addJavascriptInterface(AccountBridge(), "MuseAccountBridge")
+            // "Cek token" dari dashboard (v0.24): JANGAN lagi memuat
+            // URL settings/usage langsung — koreksi user 3 Des: meter
+            // token ada di dalam dialog Settings > General/Umum,
+            // bukan URL tersendiri. Jadi buka chat seperti biasa,
+            // lalu TOKEN_JS memandu klik Settings → General setelah
+            // halaman dimuat (tokenCheckPending + onPageFinished).
+            if (intent.getBooleanExtra(EXTRA_USAGE, false)) tokenCheckPending = true
+            loadUrl("https://muse.ai")
+        }
+
+        // Tombol switch akun: pill gelap di pojok kanan atas,
+        // menampilkan nama akun yang sedang dibuka.
+        val currentName = AccountStore.load(this)
+            .firstOrNull { (slotId, _) ->
+                AccountRegistry.slotById(slotId)?.activity == this::class.java
+            }?.second ?: "Akun"
+        switchButton = Button(this).apply {
+            text = "$currentName ▾"
+            isAllCaps = false
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            background = ContextCompat.getDrawable(context, R.drawable.bg_switch_button)
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            elevation = dp(6).toFloat()
+            alpha = 0.95f
+            // Tap = buka menu; geser = pindah posisi tombol. Klik
+            // biasa tidak dipakai — OnTouchListener yang membedakan
+            // tap vs drag (lihat onSwitchButtonTouch).
+            setOnTouchListener { v, event -> onSwitchButtonTouch(v, event) }
+        }
+
+        rootLayout = FrameLayout(this).apply {
+            addView(
+                webView,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            val margin = (16 * resources.displayMetrics.density).toInt()
+            val params = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                gravity = Gravity.TOP or Gravity.END
+                setMargins(margin, margin, margin, margin)
+            }
+            addView(switchButton, params)
+        }
+        setContentView(rootLayout)
+        // Tempelkan posisi tombol yang terakhir disimpan (kalau ada);
+        // kalau belum pernah digeser, tetap di pojok kanan atas.
+        rootLayout.post { restoreSwitchButtonPosition() }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Rotasi mengubah ukuran layar — tempelkan lagi posisi tombol
+        // yang tersimpan (disimpan sebagai fraksi, jadi proporsional).
+        if (::rootLayout.isInitialized) {
+            rootLayout.post { restoreSwitchButtonPosition() }
+        }
+    }
+
+    /**
+     * Tap tombol switch = buka menu; geser = pindah posisi tombol.
+     * Yang membedakan keduanya: kalau jari bergerak melewati ambang
+     * sentuh sistem, itu drag; kalau tidak, itu tap. Posisi hasil
+     * drag disimpan supaya tetap di tempat yang sama saat sesi
+     * dibuka lagi.
+     */
+    private fun onSwitchButtonTouch(v: View, event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                dragDownRawX = event.rawX
+                dragDownRawY = event.rawY
+                dragStartX = v.x
+                dragStartY = v.y
+                dragMoved = false
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = event.rawX - dragDownRawX
+                val dy = event.rawY - dragDownRawY
+                val slop = ViewConfiguration.get(this).scaledTouchSlop
+                if (!dragMoved && (abs(dx) > slop || abs(dy) > slop)) {
+                    dragMoved = true
+                }
+                if (dragMoved) {
+                    val parent = v.parent as View
+                    val maxX = (parent.width - v.width).toFloat().coerceAtLeast(0f)
+                    val maxY = (parent.height - v.height).toFloat().coerceAtLeast(0f)
+                    v.x = (dragStartX + dx).coerceIn(0f, maxX)
+                    v.y = (dragStartY + dy).coerceIn(0f, maxY)
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                if (!dragMoved) {
+                    showSwitchMenu()
+                } else {
+                    saveSwitchButtonPosition()
+                }
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> return true
+            else -> return false
+        }
+    }
+
+    private fun saveSwitchButtonPosition() {
+        if (!::rootLayout.isInitialized || !::switchButton.isInitialized) return
+        val w = rootLayout.width
+        val h = rootLayout.height
+        if (w <= 0 || h <= 0) return
+        getSharedPreferences(PREFS_SWITCH_POS, Context.MODE_PRIVATE).edit()
+            .putFloat(KEY_POS_X_FRAC, switchButton.x / w)
+            .putFloat(KEY_POS_Y_FRAC, switchButton.y / h)
+            .apply()
+    }
+
+    private fun restoreSwitchButtonPosition() {
+        if (!::rootLayout.isInitialized || !::switchButton.isInitialized) return
+        val w = rootLayout.width
+        val h = rootLayout.height
+        if (w <= 0 || h <= 0) return
+        val prefs = getSharedPreferences(PREFS_SWITCH_POS, Context.MODE_PRIVATE)
+        if (!prefs.contains(KEY_POS_X_FRAC)) return
+        val fx = prefs.getFloat(KEY_POS_X_FRAC, 1f).coerceIn(0f, 1f)
+        val fy = prefs.getFloat(KEY_POS_Y_FRAC, 0f).coerceIn(0f, 1f)
+        val maxX = (w - switchButton.width).toFloat().coerceAtLeast(0f)
+        val maxY = (h - switchButton.height).toFloat().coerceAtLeast(0f)
+        switchButton.x = (fx * w).coerceIn(0f, maxX)
+        switchButton.y = (fy * h).coerceIn(0f, maxY)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isForeground = true
+        // Kalau akun ini sudah dihapus dari menu utama selagi sesinya
+        // masih kebuka di belakang, tutup sesi ini — jangan biarkan
+        // akun yang sudah dihapus tetap bisa dibuka.
+        val mySlotId =
+            AccountRegistry.slots.firstOrNull { it.activity == this::class.java }?.id
+        if (mySlotId != null &&
+            AccountStore.load(this).none { it.first == mySlotId }
+        ) {
+            finish()
+            return
+        }
+        // Dashboard (v0.20): sesi ini dibuka = tandai sudah dibaca +
+        // catat waktu dibuka. Mencakup semua jalur masuk (tap kartu
+        // di dashboard, menu pill, ketuk notifikasi).
+        mySlotId?.let { DashboardStore.markOpened(this, it) }
+        BadgeHelper.syncBadge(this)
+        // Nama akun bisa berubah (rename manual) — segarkan
+        // label tombol switch setiap kali sesi ini dibuka lagi.
+        if (::switchButton.isInitialized) {
+            val currentName = AccountStore.load(this)
+                .firstOrNull { (slotId, _) ->
+                    AccountRegistry.slotById(slotId)?.activity == this::class.java
+                }?.second ?: "Akun"
+            switchButton.text = "$currentName ▾"
+        }
+    }
+
+    /** Mulai satu permintaan "Cek token" (v0.25, alur v0.28):
+     * toast langsung supaya user tahu aplikasi sedang bekerja,
+     * lalu panggil TOKEN_JS dengan retry dan pasang watchdog.
+     * v0.28: jalur utama Server Action dulu (tanpa buka Settings)
+     * — toast awal "Mengecek token…"; kalau Server Action gagal,
+     * TOKEN_JS memberi tahu lewat onTokenDomFallback dan toast
+     * "Membuka Settings…" muncul saat alur DOM mulai. Watchdog
+     * 45 detik total (10 detik Server Action + ~29 detik alur DOM
+     * terburuk + margin). */
+    private fun startTokenCheck() {
+        if (!::webView.isInitialized) return
+        tokenCheckActive = true
+        tokenCheckFound = false
+        tokenCheckRetryCount = 0
+        Toast.makeText(this, "Mengecek token…", Toast.LENGTH_SHORT).show()
+        tokenCheckWatchdog?.let { tokenCheckHandler.removeCallbacks(it) }
+        val watchdog = Runnable {
+            if (tokenCheckActive && !tokenCheckFound) {
+                tokenCheckActive = false
+                Toast.makeText(
+                    this,
+                    "Token belum terbaca — buka sendiri Settings → General",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+        tokenCheckWatchdog = watchdog
+        tokenCheckHandler.postDelayed(watchdog, 45_000)
+        requestTokenCheck()
+    }
+
+    /** Minta TOKEN_JS memandu buka Settings → General/Umum
+     * ("Cek token", v0.24, diperkuat v0.25). evaluateJavascript
+     * jalan async — panggilan langsung setelah inject TOKEN_JS
+     * bisa jadi no-op kalau __museRequestTokenCheck belum
+     * terdefinisi (bug v0.24: tokenCheckPending sudah di-false-kan,
+     * tidak ada yang mencoba lagi). Karena itu dicek dulu apakah
+     * fungsinya ada, dan diulang sampai 5x tiap 800 ms. Kalau
+     * tetap tidak ada, TOKEN_JS dipasang ulang lalu dipanggil. */
+    private fun requestTokenCheck() {
+        if (!::webView.isInitialized) return
+        webView.evaluateJavascript(
+            "typeof window.__museRequestTokenCheck === 'function' ? 'ok' : 'missing';",
+        ) { result ->
+            if (result?.contains("ok") == true) {
+                tokenCheckRetryCount = 0
+                webView.evaluateJavascript("window.__museRequestTokenCheck();", null)
+            } else if (tokenCheckRetryCount < 5) {
+                tokenCheckRetryCount++
+                tokenCheckHandler.postDelayed({ requestTokenCheck() }, 800)
+            } else {
+                // TOKEN_JS belum terpasang (mis. halaman dimuat ulang
+                // sebelum inject selesai) — pasang ulang lalu panggil.
+                tokenCheckRetryCount = 0
+                webView.evaluateJavascript(TOKEN_JS, null)
+                webView.evaluateJavascript(
+                    "window.__museRequestTokenCheck && window.__museRequestTokenCheck();",
+                    null,
+                )
+            }
+        }
+    }
+
+    /** Slot akun sesi ini (dari class activity-nya). */
+    private fun mySlotId(): String? =
+        AccountRegistry.slots.firstOrNull { it.activity == this::class.java }?.id
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        // "Cek token" dari kartu dashboard saat sesi sudah jalan
+        // (v0.24, diperkuat v0.25): JANGAN arahkan ke URL
+        // settings/usage lagi — meter token ada di dialog Settings
+        // > General/Umum. Sesi sudah dimuat, jadi langsung mulai
+        // permintaan (toast + watchdog + retry di startTokenCheck);
+        // tokenCheckPending tidak dipakai di jalur ini supaya
+        // onPageFinished berikutnya tidak memicu pengecekan basi.
+        if (intent.getBooleanExtra(EXTRA_USAGE, false)) {
+            startTokenCheck()
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        isForeground = false
+        // Simpan cookie ke disk setiap kali sesi ditinggalkan, supaya
+        // login tidak hilang kalau proses dimatikan Android.
+        CookieManager.getInstance().flush()
+    }
+
+    override fun onBackPressed() {
+        if (::webView.isInitialized && webView.canGoBack()) {
+            webView.goBack()
+        } else {
+            super.onBackPressed()
+        }
+    }
+
+    override fun onDestroy() {
+        // Jangan destroy WebView saat switch akun: MainActivity memakai
+        // REORDER_TO_FRONT, jadi proses ini tetap hidup di background.
+        if (::webView.isInitialized) {
+            webView.destroy()
+        }
+        super.onDestroy()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_WRITE_STORAGE) {
+            val req = pendingDownload
+            pendingDownload = null
+            if (grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED && req != null
+            ) {
+                startDownload(req.url, req.userAgent, req.contentDisposition, req.mimetype)
+            } else {
+                Toast.makeText(
+                    this,
+                    "Izin penyimpanan ditolak — download dibatalkan",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == FILE_CHOOSER_REQUEST) {
+            val result = WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+            fileChooserCallback?.onReceiveValue(result)
+            fileChooserCallback = null
+        }
+    }
+
+    private fun onDownloadRequested(
+        url: String,
+        userAgent: String,
+        contentDisposition: String,
+        mimetype: String,
+    ) {
+        // blob: — DownloadManager tidak bisa mengambilnya; isi file
+        // masih hidup di halaman, jadi ambil lewat JS lalu kirim ke
+        // aplikasi lewat bridge. Nama file diambil dari anchor yang
+        // terakhir diklik (kalau ada).
+        if (url.startsWith("blob:")) {
+            val safeUrl = url.replace("\\", "\\\\").replace("'", "\\'")
+            webView.evaluateJavascript(
+                "(function(){var a=window.__lastAnchor;" +
+                    "var n=(a&&a.href==='$safeUrl'&&a.download)?a.download:'download';" +
+                    "window.__museFetchAndSend('$safeUrl',n);})();",
+                null,
+            )
+            return
+        }
+        // data: — isinya sudah ada di URL-nya (base64), simpan langsung.
+        if (url.startsWith("data:")) {
+            val comma = url.indexOf(',')
+            if (comma > 0) {
+                val meta = url.substring(5, comma)
+                val mime = meta.substringBefore(';').ifEmpty { "application/octet-stream" }
+                val bytes = try {
+                    Base64.decode(url.substring(comma + 1), Base64.DEFAULT)
+                } catch (_: Exception) {
+                    null
+                }
+                if (bytes != null) {
+                    val name = sanitizeFilename("download", mime)
+                    val ok = saveBytesToDownloads(bytes, name, mime)
+                    Toast.makeText(
+                        this,
+                        if (ok) "Download selesai: $name" else "Download gagal",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                } else {
+                    Toast.makeText(this, "Download gagal", Toast.LENGTH_SHORT).show()
+                }
+            }
+            return
+        }
+        // DownloadManager hanya bisa URL http/https biasa.
+        if (!URLUtil.isNetworkUrl(url)) {
+            Toast.makeText(
+                this,
+                "File ini tidak bisa di-download dari aplikasi",
+                Toast.LENGTH_SHORT,
+            ).show()
+            return
+        }
+        // Android 9 (API 28) masih butuh izin tulis untuk folder publik;
+        // Android 10+ tidak butuh.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            ContextCompat.checkSelfPermission(
+                this,
+                android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingDownload = DownloadRequest(url, userAgent, contentDisposition, mimetype)
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                REQUEST_WRITE_STORAGE,
+            )
+            return
+        }
+        startDownload(url, userAgent, contentDisposition, mimetype)
+    }
+
+    private fun startDownload(
+        url: String,
+        userAgent: String,
+        contentDisposition: String,
+        mimetype: String,
+    ) {
+        try {
+            val filename = URLUtil.guessFileName(url, contentDisposition, mimetype)
+            val request = DownloadManager.Request(Uri.parse(url)).apply {
+                setMimeType(mimetype)
+                addRequestHeader("User-Agent", userAgent)
+                // Cookie sesi akun yang sedang dibuka — penting supaya
+                // file yang butuh login tetap bisa diunduh.
+                CookieManager.getInstance().getCookie(url)?.let {
+                    addRequestHeader("Cookie", it)
+                }
+                setTitle(filename)
+                setDescription("Download dari Muse")
+                setNotificationVisibility(
+                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED,
+                )
+                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename)
+                setAllowedOverMetered(true)
+                setAllowedOverRoaming(true)
+            }
+            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            dm.enqueue(request)
+            Toast.makeText(this, "Download dimulai: $filename", Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) {
+            Toast.makeText(this, "Download gagal dimulai", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /**
+     * Dipanggil halaman web lewat JavascriptInterface "MuseDownloadBridge".
+     * Berjalan di thread background (bukan UI) — Toast harus lewat
+     * runOnUiThread. Dipakai untuk file blob: yang tidak bisa
+     * diambil DownloadManager: halaman mengirim isinya sebagai base64.
+     */
+    private inner class DownloadBridge {
+        @JavascriptInterface
+        fun onFileData(base64: String, filename: String, mimeType: String) {
+            try {
+                val bytes = Base64.decode(base64, Base64.DEFAULT)
+                val name = sanitizeFilename(filename, mimeType)
+                val ok = saveBytesToDownloads(bytes, name, mimeType)
+                runOnUiThread {
+                    Toast.makeText(
+                        this@MuseActivity,
+                        if (ok) "Download selesai: $name" else "Download gagal",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            } catch (_: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this@MuseActivity, "Download gagal", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onFileError(message: String) {
+            runOnUiThread {
+                Toast.makeText(
+                    this@MuseActivity,
+                    "Download gagal: $message",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+
+    /**
+     * Dipanggil halaman web lewat JavascriptInterface "MuseNotifyBridge"
+     * saat Muse selesai menjawab (lihat NOTIFY_JS). Berjalan di thread
+     * background — NotificationManager boleh dipanggil dari thread
+     * mana saja. Kalau sesi ini sedang dibuka (foreground), user
+     * sudah melihat jawabannya, jadi notif dilewati.
+     */
+    private inner class NotifyBridge {
+        @JavascriptInterface
+        fun onReplyStarted() {
+            // Sinyal deteksi saja; tidak ada aksi (dulu Toast diagnostik v0.18-debug, dihapus di v0.19).
+        }
+
+        @JavascriptInterface
+        fun onReplyFinished(snippet: String) {
+            val slotId =
+                AccountRegistry.slots.firstOrNull {
+                    it.activity == this@MuseActivity::class.java
+                }?.id ?: return
+            val fg = isForeground
+            // Statistik dashboard (v0.20) selalu dicatat: balasan
+            // dihitung walau sedang dibuka; "belum dibaca" cuma naik
+            // kalau user tidak sedang melihat sesi ini.
+            DashboardStore.recordReply(this@MuseActivity, slotId, markUnread = !fg)
+            BadgeHelper.syncBadge(this@MuseActivity)
+            if (fg) return
+            // Akun yang dibisukan tetap menghitung statistik tapi
+            // tidak memunculkan notifikasi.
+            if (DashboardStore.getStats(this@MuseActivity, slotId).muted) return
+            val slotIndex =
+                AccountRegistry.slots.indexOfFirst {
+                    it.activity == this@MuseActivity::class.java
+                }
+            if (slotIndex < 0) return
+            val name = AccountStore.load(this@MuseActivity)
+                .firstOrNull { (id, _) ->
+                    AccountRegistry.slotById(id)?.activity ==
+                        this@MuseActivity::class.java
+                }?.second ?: "Muse"
+            NotificationHelper.notifyReplyDone(
+                this@MuseActivity,
+                name,
+                slotIndex,
+                snippet.trim(),
+                this@MuseActivity::class.java,
+            )
+        }
+    }
+
+    /**
+     * Dipanggil halaman web lewat JavascriptInterface
+     * "MuseTokenBridge" saat TOKEN_JS berhasil membaca meter
+     * pemakaian dari layar Usage (lihat TOKEN_JS). Berjalan di
+     * thread background — Toast harus lewat runOnUiThread.
+     *
+     * Toast HANYA saat pembacaan terjadi di halaman Usage (tombol
+     * "Cek token" di dashboard) dan angkanya berubah / baru pertama
+     * kali terbaca — supaya buka chat biasa tidak memunculkan toast
+     * acak. Nilai yang disimpan dipakai kartu dashboard.
+     */
+    private inner class TokenBridge {
+        @JavascriptInterface
+        fun onTokenFound(
+            remainingPct: Int,
+            resetText: String,
+            extraText: String,
+            isUsagePage: Boolean,
+        ) {
+            val slotId =
+                AccountRegistry.slots.firstOrNull {
+                    it.activity == this@MuseActivity::class.java
+                }?.id ?: return
+            val pct = remainingPct.coerceIn(-1, 100)
+            val prev = DashboardStore.getToken(this@MuseActivity, slotId)
+            val changed = pct != prev.remainingPct ||
+                resetText != prev.resetText || extraText != prev.extraText
+            DashboardStore.saveToken(
+                this@MuseActivity,
+                slotId,
+                DashboardStore.TokenInfo(
+                    remainingPct = if (pct >= 0) pct else prev.remainingPct,
+                    resetText = resetText.ifEmpty { prev.resetText },
+                    extraText = extraText.ifEmpty { prev.extraText },
+                    checkedAt = System.currentTimeMillis(),
+                ),
+            )
+            // "Cek token" berhasil (v0.25): matikan watchdog 30 detik
+            // supaya toast "tidak bisa membuka Settings" tidak muncul
+            // padahal angkanya sudah terbaca.
+            if (tokenCheckActive) {
+                tokenCheckFound = true
+                tokenCheckActive = false
+                tokenCheckWatchdog?.let { tokenCheckHandler.removeCallbacks(it) }
+            }
+            if (!isUsagePage || pct < 0 || !changed) return
+            val name = AccountStore.load(this@MuseActivity)
+                .firstOrNull { (id, _) ->
+                    AccountRegistry.slotById(id)?.activity ==
+                        this@MuseActivity::class.java
+                }?.second ?: "Muse"
+            runOnUiThread {
+                // Paket unlimited dilaporkan TOKEN_JS sebagai sisa
+                // 100% + extraText "Tanpa batas" — toast-nya jangan
+                // bilang "sisa 100%".
+                val msg = if (extraText.startsWith("Tanpa batas", ignoreCase = true)) {
+                    "Token $name: tanpa batas"
+                } else {
+                    "Token $name: sisa $pct%"
+                }
+                Toast.makeText(
+                    this@MuseActivity,
+                    msg,
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+
+        /** Server Action gagal → TOKEN_JS lanjut ke alur DOM v0.27:
+         * beri tahu user bahwa aplikasi sekarang membuka Settings
+         * (toast "Membuka Settings…" hanya untuk jalur ini — jalur
+         * Server Action yang berhasil tidak pernah menampilkannya). */
+        @JavascriptInterface
+        fun onTokenDomFallback() {
+            if (!tokenCheckActive) return
+            runOnUiThread {
+                Toast.makeText(
+                    this@MuseActivity,
+                    "Membuka Settings…",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+
+    /**
+     * Dipanggil halaman web lewat JavascriptInterface
+     * "MuseAccountBridge" (v0.28, lihat TOKEN_JS): nama akun yang
+     * terdeteksi dari judul tab + status sesi dari /api/session.
+     * Disimpan per akun di DashboardStore; dashboard menampilkan
+     * nama terdeteksi sebagai SUBTITLE dan status sesi sebagai pill
+     * tambahan. Nama MANUAL user TIDAK pernah diganti oleh ini.
+     */
+    private inner class AccountBridge {
+        @JavascriptInterface
+        fun onIdentityDetected(name: String) {
+            val slotId =
+                AccountRegistry.slots.firstOrNull {
+                    it.activity == this@MuseActivity::class.java
+                }?.id ?: return
+            DashboardStore.setDetectedName(this@MuseActivity, slotId, name)
+        }
+
+        @JavascriptInterface
+        fun onSessionStatus(vmState: String, vmName: String, expired: Boolean) {
+            val slotId =
+                AccountRegistry.slots.firstOrNull {
+                    it.activity == this@MuseActivity::class.java
+                }?.id ?: return
+            DashboardStore.setSessionStatus(
+                this@MuseActivity,
+                slotId,
+                vmState,
+                vmName,
+                expired,
+            )
+        }
+    }
+
+    /** Simpan byte ke folder Downloads publik. Android 10+ pakai
+     * MediaStore (tanpa izin); Android 9 tulis langsung ke file
+     * (butuh izin tulis — kalau belum ada, tulisnya gagal). */
+    private fun saveBytesToDownloads(bytes: ByteArray, filename: String, mimeType: String): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, filename)
+                    put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = contentResolver.insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    values,
+                ) ?: return false
+                contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return false
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+                true
+            } else {
+                val dir = Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOWNLOADS,
+                )
+                if (!dir.exists()) dir.mkdirs()
+                File(dir, filename).outputStream().use { it.write(bytes) }
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun sanitizeFilename(filename: String, mimeType: String): String {
+        var name = filename.substringAfterLast('/').substringAfterLast('\\').trim()
+        if (name.isEmpty()) name = "download"
+        if (!name.contains('.')) {
+            val ext = when (mimeType) {
+                "application/vnd.android.package-archive" -> ".apk"
+                "image/png" -> ".png"
+                "image/jpeg" -> ".jpg"
+                "application/pdf" -> ".pdf"
+                "video/mp4" -> ".mp4"
+                "audio/mpeg" -> ".mp3"
+                "text/plain" -> ".txt"
+                "application/zip" -> ".zip"
+                else -> ""
+            }
+            name += ext
+        }
+        return name
+    }
+
+    private fun showSwitchMenu() {
+        val popup = PopupMenu(this, switchButton)
+        val accounts = AccountStore.load(this)
+        val currentSlotId =
+            AccountRegistry.slots.firstOrNull { it.activity == this::class.java }?.id
+        accounts.forEachIndexed { index, (slotId, name) ->
+            val label = if (slotId == currentSlotId) "✓ $name" else name
+            popup.menu.add(Menu.NONE, index, Menu.NONE, label)
+        }
+        popup.menu.add(Menu.NONE, MENU_MAIN, Menu.NONE, "Menu utama")
+        popup.menu.add(Menu.NONE, MENU_ADD, Menu.NONE, "＋ Tambah akun")
+        popup.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                MENU_MAIN, MENU_ADD -> {
+                    // "Tambah akun" adanya di menu utama — buka menu utama,
+                    // tombolnya ada di sana.
+                    startActivity(
+                        Intent(this, MainActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                        },
+                    )
+                    true
+                }
+                else -> {
+                    val (slotId, _) = accounts[item.itemId]
+                    val slot = AccountRegistry.slotById(slotId)
+                        ?: return@setOnMenuItemClickListener false
+                    startActivity(
+                        Intent(this, slot.activity).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                        },
+                    )
+                    true
+                }
+            }
+        }
+        popup.show()
+    }
+
+    companion object {
+        private const val MENU_MAIN = 1001
+        private const val MENU_ADD = 1002
+        private const val REQUEST_WRITE_STORAGE = 2001
+        private const val FILE_CHOOSER_REQUEST = 2002
+        /** Intent extra dari dashboard: minta sesi akun ini membuka
+         * panel Usage ("Cek token") — v0.24: via guided-click
+         * Settings → General/Umum, bukan navigasi URL. */
+        const val EXTRA_USAGE = "extra_usage"
+        /** JALUR LAMA (v0.23, SUDAH TIDAK DIPAKAI): layar Usage
+         * diduga ada di URL "https://muse.ai/settings/usage".
+         * Koreksi user 3 Des: meter token sebenarnya ada di dalam
+         * dialog Settings > General/Umum (panel Usage di dalam
+         * SPA), bukan URL tersendiri — jadi memuat URL ini
+         * kemungkinan besar salah alamat. Konstanta dipertahankan
+         * hanya sebagai referensi/fallback dokumentasi; alur utama
+         * v0.24 adalah guided-click di TOKEN_JS. */
+        const val USAGE_URL = "https://muse.ai/settings/usage"
+
+        /**
+         * Pembaca meter token (v0.27, ditulis ulang dari v0.26).
+         *
+         * KOREKSI USER 3 Des: meter token BUKAN di URL tersendiri —
+         * dia ada di dalam dialog Settings > General/Umum (panel
+         * Usage di dalam SPA muse.ai). v0.23 salah alamat karena
+         * membuka "https://muse.ai/settings/usage" langsung.
+         *
+         * Muse TIDAK punya API publik untuk sisa token — satu-satunya
+         * sumber adalah panel Usage di dalam sesi login akun itu.
+         *
+         * v0.27 (user 3 Des: "masih belum bisa cek token", rujuk
+         * proyek referensi MusangAPI — TEKNIKNYA dipelajari, kode
+         * ditulis ulang sendiri, bukan salinan): tiga perbaikan
+         * utama. (1) Pintu masuk Settings kini tombol "more" di
+         * dock bawah (data-testid hatch-dock-more) DULUAN, lalu
+         * tombol yang aria-label-nya persis Settings/設定/设置,
+         * baru cara lama (teks/ikon gerigi/hamburger/profil) —
+         * v0.24–v0.26 tidak pernah menargetkan dock-more, itu
+         * kemungkinan besar penyebab gagal di HP user. (2) Item
+         * Settings di dalam menu dicocokkan per anak span/div,
+         * karena teksnya membawa akhiran shortcut (mis.
+         * "設定Ctrl+,"). (3) Pembacaan Usage diambil dari
+         * DIALOG-nya saja ([role=dialog]/[aria-modal=true] yang
+         * terlihat), dibatasi baris "Usage" sampai "Language":
+         * persen mingguan dari baris sebelum "Additional tokens",
+         * persen + "(... left)" token tambahan dari baris
+         * sesudahnya. Klik dua cara (el.click() dulu, fallback
+         * event mouse sintetis di titik tengah — WebView tidak
+         * punya CDP). Tiap langkah ditunggu polling interval
+         * pendek + timeout sendiri (8/6/5/10 detik, total
+         * ~29 detik, masih di dalam watchdog 30 detik); kalau
+         * gagal total, menu/dialog sisa ditutup dengan Escape.
+         * Tetap dipertahankan: toast "Membuka Settings…",
+         * watchdog 30 detik + pesan buka manual (Kotlin), scan
+         * berkala + MutationObserver (throttle 2 detik), dedupe
+         * bridge, dukungan "Terpakai 74%", dan "belum terbaca"
+         * tanpa angka tebakan.
+         *
+         * v0.28 (user 3 Des: terapkan cara baca token ala Server
+         * Action dari proyek referensi muse-multi — tekniknya
+         * dipelajari, kode ditulis ulang sendiri, bukan salinan):
+         * JALUR UTAMA BARU — Server Action `fetchSubscriptionAction`
+         * (POST '/' + header Next-Action, actionId dicari runtime
+         * dari bundle /_next/static/, fallback ID hardcode yang bisa
+         * basi saat muse.ai redeploy), respons RSC diparse cari objek
+         * "subscription" → persen weekly, reset, plan, token tambahan.
+         * TIDAK membuka menu Settings sama sekali. Timeout 10 detik;
+         * kalau gagal/tidak ada data → alur DOM v0.27 di bawah tetap
+         * jalan sebagai fallback (watchdog Kotlin jadi 45 detik total).
+         * Auto-sync senyap sekali per halaman (~1,5 detik setelah
+         * load) supaya bar token terisi tanpa menekan tombol.
+         * Plus deteksi akun (v0.28, teknik referensi yang sama):
+         * nama akun dari judul tab "Chat — <nama>" (fallback elemen
+         * identity di panel status) + status sesi dari intersepsi
+         * fetch /api/session (vm_state/vm_name, 401 = kedaluwarsa) —
+         * keduanya dikirim lewat bridge "MuseAccountBridge" dan
+         * tampil di kartu dashboard sebagai subtitle + pill.
+         * Intersepsi fetch minimal & pass-through: request apa pun
+         * tidak diubah/diblokir, hanya respons /api/session yang
+         * di-clone dan dibaca.
+         */
+        private const val TOKEN_JS = """
+            (function() {
+              if (window.__museTokenReader) return;
+              window.__museTokenReader = true;
+              var lastSentKey = '';
+              var checkRequested = false;
+              var phase = 0;
+              var phaseStart = 0;
+              var phaseDeadline = 0;
+              var phaseClicked = false;
+              var phaseRetried = false;
+              var phaseEl = null;
+              var burgerTried = false;
+              var profileTried = false;
+              var ENTRY_MS = 8000;
+              var MENU_MS = 6000;
+              var GENERAL_MS = 5000;
+              var DIALOG_MS = 10000;
+              // Jalur Server Action (v0.28): timeout 10 detik per
+              // percobaan; ID cadangan di bawah bisa basi saat
+              // muse.ai redeploy — resolusi runtime yang utama.
+              var SA_TIMEOUT_MS = 10000;
+              var FALLBACK_SUB_ACTION_ID = '406cd44441421b58cea8309747129141947de9f499';
+              var lastSessionKey = '';
+              var lastIdentity = '';
+              function now() { return Date.now(); }
+              function clean(s, max) {
+                return String(s || '').replace(/\s+/g, ' ').trim().slice(0, max || 120);
+              }
+              // Intersepsi fetch MINIMAL (v0.28, untuk status sesi):
+              // pass-through penuh — request tidak diubah/diblokir
+              // sama sekali; hanya respons yang URL-nya mengandung
+              // /api/session yang di-clone lalu dibaca JSON-nya
+              // (vm_state/vm_name, 401 = sesi kedaluwarsa). Fetch
+              // aslinya disimpan di __museRawFetch supaya jalur
+              // Server Action memakai yang asli, bukan yang terbungkus.
+              function parseSessionResponse(status, data) {
+                var vmState = '';
+                var vmName = '';
+                if (data && typeof data === 'object') {
+                  var s = data.vm_state || data.status;
+                  if (s !== undefined && s !== null) vmState = String(s);
+                  if (data.vm_name !== undefined && data.vm_name !== null) vmName = String(data.vm_name);
+                }
+                return { vmState: vmState, vmName: vmName, expired: status === 401 };
+              }
+              window.__museParseSession = parseSessionResponse;
+              function sendSessionStatus(vmState, vmName, expired) {
+                var key = (vmState || '') + '|' + (vmName || '') + '|' + (expired ? '1' : '0');
+                if (key === lastSessionKey) return;
+                lastSessionKey = key;
+                try {
+                  if (window.MuseAccountBridge && window.MuseAccountBridge.onSessionStatus) {
+                    window.MuseAccountBridge.onSessionStatus(vmState || '', vmName || '', !!expired);
+                  }
+                } catch (e) {}
+              }
+              try {
+                if (!window.__museFetchWrapped) {
+                  window.__museFetchWrapped = true;
+                  window.__museRawFetch = window.fetch.bind(window);
+                  window.fetch = function() {
+                    var args = arguments;
+                    var url = '';
+                    try { url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || ''; } catch (e) {}
+                    var p;
+                    try { p = window.__museRawFetch.apply(window, args); }
+                    catch (e) { return Promise.reject(e); }
+                    try {
+                      if (url && url.indexOf('/api/session') !== -1) {
+                        p.then(function(res) {
+                          try {
+                            res.clone().json().then(function(d) {
+                              var parsed = parseSessionResponse(res.status, d);
+                              sendSessionStatus(parsed.vmState, parsed.vmName, parsed.expired);
+                            }).catch(function() {
+                              if (res.status === 401) sendSessionStatus('', '', true);
+                            });
+                          } catch (e) {}
+                        }).catch(function() {});
+                      }
+                    } catch (e) {}
+                    return p;
+                  };
+                }
+              } catch (e) {}
+              function visible(el) {
+                try {
+                  if (!el.getClientRects || el.getClientRects().length === 0) return false;
+                  var cs = getComputedStyle(el);
+                  if (cs && cs.visibility === 'hidden') return false;
+                  return true;
+                } catch (e) { return false; }
+              }
+              function attr(el, name) {
+                try { return el.getAttribute(name) || ''; } catch (e) { return ''; }
+              }
+              function signals(el) {
+                try {
+                  var parts = [
+                    el.innerText || '',
+                    attr(el, 'aria-label'),
+                    attr(el, 'title'),
+                    attr(el, 'data-testid'),
+                    el.id || '',
+                    (typeof el.className === 'string' ? el.className : '')
+                  ];
+                  return parts.join(' ').toLowerCase();
+                } catch (e) { return ''; }
+              }
+              // Satu klik, dua cara: el.click() dulu; kalau itu lempar error,
+              // kirim event mouse sintetis (mousedown + mouseup + click) di
+              // titik tengah elemen. WebView Android tidak punya CDP, jadi
+              // tidak ada klik koordinat asli — ini padanannya.
+              function press(el, syntheticOnly) {
+                if (!syntheticOnly) {
+                  try { el.click(); return true; } catch (e) {}
+                }
+                try {
+                  var r = el.getBoundingClientRect();
+                  var x = r.left + r.width / 2;
+                  var y = r.top + r.height / 2;
+                  var opts = { bubbles: true, cancelable: true, view: window, button: 0, clientX: x, clientY: y };
+                  el.dispatchEvent(new MouseEvent('mousedown', opts));
+                  el.dispatchEvent(new MouseEvent('mouseup', opts));
+                  el.dispatchEvent(new MouseEvent('click', opts));
+                  return true;
+                } catch (e) { return false; }
+              }
+              // Pintu masuk Settings, urutan prioritas (v0.27):
+              // 1) tombol "more" di dock bawah (data-testid hatch-dock-more) —
+              //    ini yang selama ini tidak pernah dicoba dan kemungkinan
+              //    besar penyebab gagal di HP user;
+              // 2) tombol yang aria-label-nya persis Settings / 設定 / 设置;
+              // 3) tombol berteks settings/pengaturan atau ikon gerigi (cara lama).
+              function findDockMore() {
+                try {
+                  var els = document.querySelectorAll('[data-testid="hatch-dock-more"]');
+                  for (var i = 0; i < els.length; i++) {
+                    if (visible(els[i])) return els[i];
+                  }
+                } catch (e) {}
+                return null;
+              }
+              function findAriaSettings() {
+                try {
+                  var els = document.querySelectorAll('button, [role="button"]');
+                  var labels = ['settings', '設定', '设置'];
+                  for (var i = 0; i < els.length; i++) {
+                    var el = els[i];
+                    if (!visible(el)) continue;
+                    var lab = attr(el, 'aria-label').trim().toLowerCase();
+                    if (labels.indexOf(lab) !== -1) return el;
+                  }
+                } catch (e) {}
+                return null;
+              }
+              function findTextSettings() {
+                try {
+                  var els = document.querySelectorAll('button, [role="button"], a, [role="menuitem"], [role="tab"]');
+                  var tiers = [
+                    /(^|[\s"'])(settings|pengaturan)([\s"']|$)/,
+                    /(settings|pengaturan)/,
+                    /(setting|gear)/
+                  ];
+                  for (var m = 0; m < tiers.length; m++) {
+                    for (var i = 0; i < els.length; i++) {
+                      var el = els[i];
+                      if (!visible(el)) continue;
+                      if (tiers[m].test(signals(el))) return el;
+                    }
+                  }
+                } catch (e) {}
+                return null;
+              }
+              function findEntryButton() {
+                return findDockMore() || findAriaSettings() || findTextSettings();
+              }
+              // Tombol menu hamburger (v0.26) — bukti screenshot user 3 Des:
+              // halaman chat punya hamburger di pojok kiri atas dan di
+              // bottom-nav; Settings kemungkinan ada di balik salah satu
+              // drawer/menu itu. Tombol yang sudah diklik sekali ditandai dan
+              // dilewati supaya tidak diklik berulang (toggle tutup).
+              function findBurger() {
+                try {
+                  var els = document.querySelectorAll('button, [role="button"], a, [role="menuitem"]');
+                  var matchers = [
+                    /(^|[\s"'])(menu|navigation|nav|sidebar|drawer|hamburger)([\s"']|$)/,
+                    /(menu|navigation|sidebar|drawer|hamburger)/
+                  ];
+                  for (var m = 0; m < matchers.length; m++) {
+                    for (var i = 0; i < els.length; i++) {
+                      var el = els[i];
+                      try { if (el.dataset && el.dataset.__museMenuTried) continue; } catch (e) {}
+                      if (!visible(el)) continue;
+                      if (!matchers[m].test(signals(el))) continue;
+                      return el;
+                    }
+                  }
+                } catch (e) {}
+                return null;
+              }
+              // Tombol menu profil/avatar — jalur darurat kalau tombol
+              // Settings tidak ketemu langsung.
+              function findProfile() {
+                try {
+                  var els = document.querySelectorAll('button, [role="button"], a, [role="menuitem"]');
+                  var tiers = [
+                    /(^|[\s"'])(profile|account|akun)([\s"']|$)/,
+                    /(profile|account|akun)/
+                  ];
+                  for (var m = 0; m < tiers.length; m++) {
+                    for (var i = 0; i < els.length; i++) {
+                      if (!visible(els[i])) continue;
+                      if (tiers[m].test(signals(els[i]))) return els[i];
+                    }
+                  }
+                } catch (e) {}
+                return null;
+              }
+              // Item "Settings" di dalam menu: teksnya bisa membawa akhiran
+              // shortcut (mis. "設定Ctrl+,") — jadi yang diperiksa teks elemen
+              // DAN teks tiap anak span/div-nya satu per satu, bukan hanya
+              // innerText utuh yang persis. Cari juga di dalam [role=menu].
+              var SETTINGS_LABELS = ['settings', '設定', '设置'];
+              function menuItemMatches(el) {
+                var own = '';
+                try { own = (el.textContent || '').trim().toLowerCase(); } catch (e) {}
+                if (SETTINGS_LABELS.indexOf(own) !== -1) return true;
+                try {
+                  var kids = el.querySelectorAll('span, div');
+                  for (var i = 0; i < kids.length; i++) {
+                    var t = (kids[i].textContent || '').trim().toLowerCase();
+                    if (SETTINGS_LABELS.indexOf(t) !== -1) return true;
+                  }
+                } catch (e) {}
+                return false;
+              }
+              function findMenuSettings() {
+                try {
+                  var items = document.querySelectorAll('[role="menuitem"]');
+                  for (var i = 0; i < items.length; i++) {
+                    if (visible(items[i]) && menuItemMatches(items[i])) return items[i];
+                  }
+                  var inner = document.querySelectorAll('[role="menu"] button, [role="menu"] span, [role="menu"] div');
+                  for (var j = 0; j < inner.length; j++) {
+                    if (visible(inner[j]) && menuItemMatches(inner[j])) return inner[j];
+                  }
+                } catch (e) {}
+                return null;
+              }
+              function findGeneralTab() {
+                try {
+                  var els = document.querySelectorAll('button, [role="button"], a, [role="tab"], [role="menuitem"]');
+                  var tiers = [
+                    /(^|[\s"'])(general|umum)([\s"']|$)/,
+                    /(general|umum)/
+                  ];
+                  for (var m = 0; m < tiers.length; m++) {
+                    for (var i = 0; i < els.length; i++) {
+                      if (!visible(els[i])) continue;
+                      if (tiers[m].test(signals(els[i]))) return els[i];
+                    }
+                  }
+                } catch (e) {}
+                return null;
+              }
+              // Dialog Settings yang sedang terlihat — SATU-SATUNYA sumber
+              // bacaan Usage (v0.27). Dulu scan membaca seluruh body, jadi
+              // teks chat biasa bisa ikut terbaca; sekarang hanya isi dialog.
+              function findDialog() {
+                try {
+                  var ds = document.querySelectorAll('[role="dialog"], [aria-modal="true"]');
+                  for (var i = 0; i < ds.length; i++) {
+                    if (visible(ds[i])) return ds[i];
+                  }
+                } catch (e) {}
+                return null;
+              }
+              function dialogText() {
+                var d = findDialog();
+                if (!d) return '';
+                try { return d.innerText || d.textContent || ''; } catch (e) { return ''; }
+              }
+              function toPct(s) {
+                var v = parseFloat(s);
+                if (isNaN(v) || v < 0 || v > 100) return null;
+                return v;
+              }
+              function usedPctOf(line) {
+                var m = line.match(/(\d{1,3}(?:\.\d+)?)\s*%\s*(used|terpakai|digunakan)\b/i);
+                if (m) return toPct(m[1]);
+                m = line.match(/(used|terpakai|digunakan)[^\d]{0,20}(\d{1,3}(?:\.\d+)?)\s*%/i);
+                if (m) return toPct(m[2]);
+                return null;
+              }
+              function remPctOf(line) {
+                var m = line.match(/(\d{1,3}(?:\.\d+)?)\s*%\s*(sisa|remaining|tersisa|left|remains)\b/i);
+                if (m) return toPct(m[1]);
+                m = line.match(/(sisa|remaining|tersisa|left|remains)[^\d]{0,20}(\d{1,3}(?:\.\d+)?)\s*%/i);
+                if (m) return toPct(m[2]);
+                return null;
+              }
+              // Parse teks dialog Usage, dibatasi dari baris "Usage" sampai
+              // baris "Language" supaya teks akun/profil di luar bagian itu
+              // tidak ikut terbaca. Persen mingguan diambil dari baris SEBELUM
+              // "Additional tokens"; persen + "(... left)" token tambahan dari
+              // baris SESUDAHNYA. Dukung urutan Indonesia ("Terpakai 74%").
+              function parseDialogText(text) {
+                var raw = String(text || '');
+                if (!/usage|pemakaian|penggunaan/i.test(raw)) return null;
+                var lines = [];
+                var parts = raw.split('\n');
+                for (var i = 0; i < parts.length; i++) {
+                  var ln = parts[i].replace(/\s+/g, ' ').trim();
+                  if (ln) lines.push(ln);
+                }
+                var start = 0;
+                for (var s = 0; s < lines.length; s++) {
+                  var l = lines[s].toLowerCase();
+                  if (l === 'usage' || l === 'pemakaian' || l === 'penggunaan') { start = s + 1; break; }
+                }
+                var end = lines.length;
+                for (var e = start; e < lines.length; e++) {
+                  var l2 = lines[e].toLowerCase();
+                  if (l2 === 'language' || l2 === 'bahasa' || l2 === '语言' || l2 === '語言') { end = e; break; }
+                }
+                var seg = lines.slice(start, end);
+                if (seg.length === 0) return null;
+                var joined = seg.join('\n');
+                if (!/token|remaining|sisa|left|used|terpakai|digunakan|kuota|unlimited/i.test(joined)) return null;
+                var plan = '';
+                for (var p = 0; p < seg.length; p++) {
+                  var pm = seg[p].match(/^(free|power|maximum)\s+plan$/i);
+                  if (pm) { plan = pm[1].charAt(0).toUpperCase() + pm[1].slice(1).toLowerCase(); break; }
+                }
+                var unlimited = /unlimited/i.test(joined);
+                var resetText = '';
+                var rm = joined.match(/weekly\s+limit\s+resets?\s*(?:on|in|at)?\s*([^\n]{1,60})/i) ||
+                  joined.match(/batas\s+mingguan[^\n]*?(?:direset|reset)[^\n]*?(?:pada|tanggal)?\s*:?\s*([^\n]{1,60})/i) ||
+                  joined.match(/resets?\s*(?:on|in|at)?\s*([^\n]{1,60})/i) ||
+                  joined.match(/reset\s*(?:pada|tanggal)?\s*:?\s*([^\n]{1,60})/i);
+                if (rm) {
+                  var r = clean(rm[1] || rm[0], 60).replace(/^(on|in|at|pada|tanggal)\s+/i, '');
+                  r = r.split(/\.|Additional|Token tambahan|Upgrade|Language|Bahasa|Appearance/i)[0].trim();
+                  if (r) resetText = 'Reset ' + r;
+                }
+                var extraAt = seg.length;
+                for (var a = 0; a < seg.length; a++) {
+                  if (/^(additional|extra)\s+tokens/i.test(seg[a]) || /^token\s+tambahan/i.test(seg[a])) { extraAt = a; break; }
+                }
+                var usedPct = null;
+                var remainingPct = null;
+                for (var w = 0; w < extraAt; w++) {
+                  var u = usedPctOf(seg[w]);
+                  if (u !== null) { usedPct = u; break; }
+                  var rr = remPctOf(seg[w]);
+                  if (rr !== null) { remainingPct = rr; break; }
+                }
+                if (remainingPct === null && usedPct !== null) remainingPct = 100 - usedPct;
+                if (usedPct === null && remainingPct !== null) usedPct = 100 - remainingPct;
+                var extraUsed = null;
+                var extraLeft = '';
+                for (var x = extraAt; x < seg.length; x++) {
+                  var eu = usedPctOf(seg[x]);
+                  if (eu !== null) {
+                    extraUsed = eu;
+                    var lm = seg[x].match(/\(([^)]+)\)/);
+                    if (lm) extraLeft = clean(lm[1], 60);
+                    break;
+                  }
+                }
+                if (!unlimited && remainingPct === null) return null;
+                var additionalText = '';
+                if (extraAt < seg.length) {
+                  additionalText = clean(seg.slice(extraAt, extraAt + 3).join(' '), 140)
+                    .split(/Never expires|Upgrade|Language|Bahasa|Appearance/i)[0].trim();
+                  if (extraLeft && additionalText.indexOf(extraLeft) === -1) {
+                    additionalText = (additionalText + ' (' + extraLeft + ')').trim();
+                  }
+                }
+                return {
+                  remainingPct: remainingPct,
+                  usedPct: usedPct,
+                  plan: plan,
+                  resetText: resetText,
+                  additionalText: additionalText,
+                  extraUsedPct: extraUsed,
+                  unlimited: !!unlimited
+                };
+              }
+              window.__museTokenExtract = parseDialogText;
+              // Satu jalur kirim hasil ke aplikasi (v0.28), dipakai
+              // scan DOM di bawah DAN jalur Server Action — dedupe di
+              // sini supaya angka yang sama tidak dikirim dua kali.
+              // remainingPct null (hanya token tambahan yang terbaca)
+              // dikirim sebagai -1: bridge menyimpan teks reset/extra
+              // tapi mempertahankan persen lama (lihat TokenBridge).
+              function emitParsed(data, isUsagePage) {
+                if (!data) return false;
+                var key = JSON.stringify([
+                  data.remainingPct, data.usedPct, data.resetText,
+                  data.additionalText, data.unlimited, data.plan
+                ]);
+                if (key === lastSentKey) return true;
+                lastSentKey = key;
+                var remaining = -1;
+                if (data.remainingPct !== null && data.remainingPct !== undefined) remaining = Math.round(data.remainingPct);
+                else if (data.unlimited) remaining = 100;
+                var extra = data.additionalText || '';
+                if (data.plan) extra = extra ? data.plan + ' plan \u2022 ' + extra : data.plan + ' plan';
+                if (data.unlimited) extra = extra ? 'Tanpa batas \u2022 ' + extra : 'Tanpa batas';
+                try {
+                  window.MuseTokenBridge.onTokenFound(remaining, data.resetText || '', extra, !!isUsagePage);
+                } catch (e) {}
+                return true;
+              }
+              function scan() {
+                try {
+                  var txt = dialogText();
+                  if (!txt) return false;
+                  var data = parseDialogText(txt);
+                  if (!data) return false;
+                  return emitParsed(data, true);
+                } catch (e) {
+                  return false;
+                }
+              }
+              // ---- Jalur utama v0.28: Server Action fetchSubscriptionAction ----
+              // muse.ai dibangun di Next.js — panel Usage yang sama ternyata
+              // juga disajikan lewat Server Action: POST ke '/' dengan header
+              // Next-Action mengembalikan teks RSC yang memuat objek
+              // "subscription" lengkap (persen, reset, plan, token tambahan).
+              // TIDAK perlu membuka menu Settings sama sekali. Teknik
+              // dipelajari dari proyek referensi muse-multi, ditulis ulang
+              // dengan kode sendiri; kalau muse.ai mengganti framework/
+              // endpoint, jalur ini mati dan fallback DOM v0.27 yang jalan.
+              function parseSubscriptionObject(sub) {
+                if (!sub || typeof sub !== 'object') return null;
+                var usage = (sub.usage && typeof sub.usage === 'object') ? sub.usage : {};
+                var weeklyPct = null;
+                if (typeof usage.percentUsed === 'number' && isFinite(usage.percentUsed)) weeklyPct = Math.round(usage.percentUsed);
+                if (weeklyPct === null && typeof sub.usageRowValueLabel === 'string') {
+                  var wm = sub.usageRowValueLabel.match(/(\d{1,3}(?:\.\d+)?)\s*%/);
+                  if (wm) weeklyPct = Math.round(parseFloat(wm[1]));
+                }
+                if (weeklyPct !== null && (weeklyPct < 0 || weeklyPct > 100)) weeklyPct = null;
+                var resetText = '';
+                if (typeof sub.statusSubtitle === 'string' && sub.statusSubtitle.trim()) {
+                  var rs = sub.statusSubtitle.replace(/^weekly\s+limit\s+resets?(?:\s+on)?\s+/i, '').replace(/^resets?(?:\s+on)?\s+/i, '').trim();
+                  if (rs) resetText = 'Reset ' + clean(rs, 60);
+                } else if (typeof usage.resetsAt === 'number' && usage.resetsAt > 0) {
+                  try {
+                    var d = new Date(usage.resetsAt * 1000);
+                    resetText = 'Reset ' + d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+                  } catch (e) {}
+                }
+                var plan = '';
+                var planRaw = '';
+                if (typeof sub.usageRowLabel === 'string' && sub.usageRowLabel.trim()) planRaw = sub.usageRowLabel.trim();
+                else if (sub.tier && typeof sub.tier.name === 'string') planRaw = sub.tier.name.trim();
+                if (planRaw) {
+                  plan = planRaw.replace(/\s+plan$/i, '').trim();
+                  if (plan) plan = plan.charAt(0).toUpperCase() + plan.slice(1);
+                }
+                var addPct = null;
+                var addLeft = '';
+                var additionalText = '';
+                if (typeof sub.topupRowValueLabel === 'string' && sub.topupRowValueLabel.trim()) {
+                  additionalText = clean(sub.topupRowValueLabel, 140);
+                  var am = sub.topupRowValueLabel.match(/(\d{1,3}(?:\.\d+)?)\s*%\s*used(?:\s*\(([^)]+)\))?/i);
+                  if (am) {
+                    addPct = Math.round(parseFloat(am[1]));
+                    if (am[2]) addLeft = clean(am[2], 60);
+                  }
+                }
+                if (addPct === null && typeof sub.topupTotal === 'number' && sub.topupTotal > 0 && typeof sub.topupBalance === 'number') {
+                  addPct = Math.max(0, Math.min(100, Math.round((1 - (sub.topupBalance / sub.topupTotal)) * 100)));
+                }
+                if (addLeft && additionalText.indexOf(addLeft) === -1) additionalText = (additionalText + ' (' + addLeft + ')').trim();
+                var unlimited = false;
+                if (usage.unlimited === true || sub.unlimited === true) unlimited = true;
+                else {
+                  var probe = ((typeof sub.usageRowLabel === 'string') ? sub.usageRowLabel : '') + ' ' +
+                    ((typeof sub.statusSubtitle === 'string') ? sub.statusSubtitle : '') + ' ' +
+                    ((typeof sub.topupRowLabel === 'string') ? sub.topupRowLabel : '');
+                  if (/unlimited/i.test(probe)) unlimited = true;
+                }
+                if (weeklyPct === null && addPct === null && !unlimited) return null;
+                return {
+                  remainingPct: weeklyPct === null ? null : 100 - weeklyPct,
+                  usedPct: weeklyPct,
+                  plan: plan,
+                  resetText: resetText,
+                  additionalText: additionalText,
+                  extraUsedPct: addPct,
+                  unlimited: !!unlimited
+                };
+              }
+              window.__museParseSubscription = parseSubscriptionObject;
+              function findSubscriptionIn(node, depth) {
+                if (!node || depth > 4 || typeof node !== 'object') return null;
+                if (node.subscription && typeof node.subscription === 'object') return node.subscription;
+                if (Array.isArray(node)) {
+                  for (var i = 0; i < node.length; i++) {
+                    var hit = findSubscriptionIn(node[i], depth + 1);
+                    if (hit) return hit;
+                  }
+                  return null;
+                }
+                for (var k in node) {
+                  if (!Object.prototype.hasOwnProperty.call(node, k)) continue;
+                  var v = node[k];
+                  if (v && typeof v === 'object') {
+                    var h2 = findSubscriptionIn(v, depth + 1);
+                    if (h2) return h2;
+                  }
+                }
+                return null;
+              }
+              function extractBalancedJson(text, openIdx) {
+                var depth = 0;
+                var inStr = false;
+                var esc = false;
+                for (var i = openIdx; i < text.length; i++) {
+                  var ch = text[i];
+                  if (inStr) {
+                    if (esc) esc = false;
+                    else if (ch === '\\') esc = true;
+                    else if (ch === '"') inStr = false;
+                  } else {
+                    if (ch === '"') inStr = true;
+                    else if (ch === '{') depth++;
+                    else if (ch === '}') {
+                      depth--;
+                      if (depth === 0) return text.slice(openIdx, i + 1);
+                    }
+                  }
+                }
+                return null;
+              }
+              function parseRscText(text) {
+                var raw = String(text || '');
+                if (!raw || raw.indexOf('"subscription"') === -1) return null;
+                var lines = raw.split(/\r?\n/);
+                for (var i = 0; i < lines.length; i++) {
+                  var line = lines[i].trim();
+                  var colonIdx = line.indexOf(':');
+                  var jsonPart = (colonIdx > 0 && colonIdx <= 4) ? line.slice(colonIdx + 1) : line;
+                  if (jsonPart.charAt(0) !== '{' && jsonPart.charAt(0) !== '[') continue;
+                  try {
+                    var parsed = JSON.parse(jsonPart);
+                    var sub = findSubscriptionIn(parsed, 0);
+                    if (sub) return parseSubscriptionObject(sub);
+                  } catch (e) {}
+                }
+                try {
+                  var keyIdx = raw.indexOf('"subscription"');
+                  var braceIdx = raw.indexOf('{', raw.indexOf(':', keyIdx));
+                  if (braceIdx !== -1) {
+                    var objJson = extractBalancedJson(raw, braceIdx);
+                    if (objJson) return parseSubscriptionObject(JSON.parse(objJson));
+                  }
+                } catch (e) {}
+                return null;
+              }
+              window.__museParseRsc = parseRscText;
+              function resolveSubscriptionActionId() {
+                if (window.__museSubActionId) return Promise.resolve(window.__museSubActionId);
+                var rawFetch = window.__museRawFetch || window.fetch.bind(window);
+                var list = [];
+                try {
+                  var scripts = document.querySelectorAll('script[src*="/_next/static/"]');
+                  for (var i = 0; i < scripts.length; i++) {
+                    if (scripts[i].src) list.push(scripts[i].src);
+                  }
+                } catch (e) {}
+                var chain = Promise.resolve(null);
+                list.forEach(function(src) {
+                  chain = chain.then(function(found) {
+                    if (found) return found;
+                    return rawFetch(src, { cache: 'force-cache' }).then(function(r) { return r.text(); }).then(function(txt) {
+                      var idx = txt.indexOf('fetchSubscriptionAction');
+                      if (idx === -1) return null;
+                      var head = txt.slice(Math.max(0, idx - 4000), idx);
+                      var m = head.match(/["']([0-9a-f]{40,42})["']/g);
+                      if (m && m.length) {
+                        var last = m[m.length - 1].replace(/["']/g, '');
+                        window.__museSubActionId = last;
+                        return last;
+                      }
+                      return null;
+                    }).catch(function() { return null; });
+                  });
+                });
+                return chain.then(function(found) {
+                  if (found) return found;
+                  window.__museSubActionId = FALLBACK_SUB_ACTION_ID;
+                  return FALLBACK_SUB_ACTION_ID;
+                });
+              }
+              function fetchQuotaDirect(isManual) {
+                if (window.__museQuotaFetching) return Promise.resolve(false);
+                if (!location.hostname || location.hostname.indexOf('muse.ai') === -1) return Promise.resolve(false);
+                window.__museQuotaFetching = true;
+                var rawFetch = window.__museRawFetch || window.fetch.bind(window);
+                return resolveSubscriptionActionId().then(function(actionId) {
+                  return rawFetch('/', {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: {
+                      'Accept': 'text/x-component',
+                      'Content-Type': 'text/plain;charset=UTF-8',
+                      'Next-Action': actionId
+                    },
+                    body: JSON.stringify([{ includeAgreement: false }])
+                  });
+                }).then(function(res) {
+                  if (!res || !res.ok) return false;
+                  return res.text().then(function(txt) {
+                    var parsed = parseRscText(txt);
+                    if (parsed) return emitParsed(parsed, !!isManual);
+                    return false;
+                  });
+                }).catch(function() { return false; }).then(function(ok) {
+                  window.__museQuotaFetching = false;
+                  return ok;
+                });
+              }
+              // Gagal total: tutup sisa menu/dialog dengan Escape supaya UI
+              // tidak nyangkut setengah terbuka (menu drawer / dialog Settings
+              // ketinggalan buka di layar chat).
+              function dismissUi() {
+                try {
+                  for (var round = 0; round < 2; round++) {
+                    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, cancelable: true }));
+                    document.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, cancelable: true }));
+                  }
+                } catch (e) {}
+              }
+              function setPhase(p, timeoutMs) {
+                phase = p;
+                phaseStart = now();
+                phaseDeadline = phaseStart + timeoutMs;
+                phaseClicked = false;
+                phaseRetried = false;
+                phaseEl = null;
+              }
+              // Mesin fase (v0.27): tiap langkah ditunggu dengan polling
+              // interval pendek + timeout sendiri, bukan hitungan tick kaku.
+              // 0 = cari + klik pintu masuk Settings (8 detik)
+              // 1 = cari + klik item Settings di menu (6 detik)
+              // 2 = cari + klik tab General/Umum (5 detik)
+              // 3 = tunggu dialog Usage terbaca (10 detik)
+              // Total terburuk ~29 detik — masih di dalam watchdog 30 detik.
+              function step() {
+                if (!checkRequested) return;
+                var t = now();
+                if (phase === 0) {
+                  var entry = findEntryButton();
+                  if (entry) {
+                    if (!phaseClicked) {
+                      phaseClicked = true;
+                      phaseEl = entry;
+                      press(entry, false);
+                      return;
+                    }
+                    if (findMenuSettings() || findDialog() || findGeneralTab()) {
+                      setPhase(1, MENU_MS);
+                      return;
+                    }
+                    if (t >= phaseDeadline) {
+                      if (!phaseRetried && phaseEl) {
+                        phaseRetried = true;
+                        press(phaseEl, true);
+                        phaseDeadline = t + 2000;
+                        return;
+                      }
+                      setPhase(1, MENU_MS);
+                    }
+                    return;
+                  }
+                  if (!burgerTried && t - phaseStart > 3000) {
+                    var burger = findBurger();
+                    if (burger) {
+                      burgerTried = true;
+                      try { burger.dataset.__museMenuTried = '1'; } catch (e) {}
+                      press(burger, false);
+                      return;
+                    }
+                  }
+                  if (!profileTried && t - phaseStart > 5000) {
+                    var prof = findProfile();
+                    if (prof) {
+                      profileTried = true;
+                      press(prof, false);
+                      return;
+                    }
+                  }
+                  if (t >= phaseDeadline) {
+                    checkRequested = false;
+                    dismissUi();
+                  }
+                  return;
+                }
+                if (phase === 1) {
+                  var item = findMenuSettings();
+                  if (item) {
+                    press(item, false);
+                    setPhase(2, GENERAL_MS);
+                    return;
+                  }
+                  if (findDialog() || findGeneralTab()) {
+                    setPhase(2, GENERAL_MS);
+                    return;
+                  }
+                  if (t >= phaseDeadline) setPhase(2, GENERAL_MS);
+                  return;
+                }
+                if (phase === 2) {
+                  var tab = findGeneralTab();
+                  if (tab) {
+                    press(tab, false);
+                    setPhase(3, DIALOG_MS);
+                    return;
+                  }
+                  if (t >= phaseDeadline) setPhase(3, DIALOG_MS);
+                  return;
+                }
+                if (t >= phaseDeadline) {
+                  checkRequested = false;
+                  dismissUi();
+                }
+              }
+              function tick() {
+                if (scan()) {
+                  checkRequested = false;
+                  return;
+                }
+                if (checkRequested) step();
+              }
+              window.__museRequestTokenCheck = function() {
+                // Jalur utama v0.28: Server Action dulu — tanpa membuka
+                // Settings sama sekali. Timeout 10 detik; kalau gagal /
+                // tidak ada data, lanjut ke alur DOM v0.27 (fase 0).
+                var settled = false;
+                var timer = setTimeout(function() {
+                  if (!settled) { settled = true; startDomCheck(); }
+                }, SA_TIMEOUT_MS);
+                try {
+                  fetchQuotaDirect(true).then(function(ok) {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    if (ok) { checkRequested = false; return; }
+                    startDomCheck();
+                  }).catch(function() {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    startDomCheck();
+                  });
+                } catch (e) {
+                  if (!settled) { settled = true; clearTimeout(timer); startDomCheck(); }
+                }
+                function startDomCheck() {
+                  try {
+                    if (window.MuseTokenBridge && window.MuseTokenBridge.onTokenDomFallback) window.MuseTokenBridge.onTokenDomFallback();
+                  } catch (e) {}
+                  checkRequested = true;
+                  burgerTried = false;
+                  profileTried = false;
+                  setPhase(0, ENTRY_MS);
+                  tick();
+                }
+              };
+              // Deteksi nama akun yang sedang login (v0.28, teknik dari
+              // proyek referensi muse-multi): judul tab berpola
+              // "Chat — <nama>", fallback elemen identity di panel
+              // status. Nama MANUAL user tetap label utama di dashboard;
+              // yang terdeteksi ini hanya subtitle. Dedupe: hanya kirim
+              // kalau berubah (dan bukan sekadar kata "Muse").
+              function parseIdentityTitle(title) {
+                var mm = String(title || '').match(/Chat\s*[—\-]\s*(.+)$/i);
+                if (!mm || !mm[1]) return null;
+                var n = mm[1].replace(/\s+/g, ' ').trim().slice(0, 60);
+                if (!n || n.toLowerCase() === 'muse') return null;
+                return n;
+              }
+              window.__museParseIdentityTitle = parseIdentityTitle;
+              function detectIdentity() {
+                try {
+                  var name = parseIdentityTitle(document.title || '');
+                  if (!name) {
+                    var idEl = null;
+                    try {
+                      idEl = document.querySelector('[data-testid="hatch-status-panel-sliding-surface"] [data-testid*="identity"], header [data-testid*="user"]');
+                    } catch (e) {}
+                    if (idEl && idEl.textContent) name = idEl.textContent.trim().split('\n')[0].trim();
+                  }
+                  if (name) name = name.replace(/\s+/g, ' ').trim().slice(0, 60);
+                  if (!name || name.toLowerCase() === 'muse') return;
+                  if (name === lastIdentity) return;
+                  lastIdentity = name;
+                  try {
+                    if (window.MuseAccountBridge && window.MuseAccountBridge.onIdentityDetected) {
+                      window.MuseAccountBridge.onIdentityDetected(name);
+                    }
+                  } catch (e) {}
+                } catch (e) {}
+              }
+              window.__museDetectIdentity = detectIdentity;
+              setInterval(tick, 400);
+              var lastObserverRun = 0;
+              try {
+                new MutationObserver(function() {
+                  var n = Date.now();
+                  if (n - lastObserverRun < 2000) return;
+                  lastObserverRun = n;
+                  scan();
+                  detectIdentity();
+                }).observe(document.body, { childList: true, subtree: true, characterData: true });
+              } catch (e) {}
+              // Sinkronisasi token senyap sekali per halaman (v0.28):
+              // bar token terisi tanpa menekan tombol. Hanya Server
+              // Action (tanpa buka Settings), sekali saja, ~1,5 detik
+              // setelah halaman dimuat.
+              if (!window.__museInitialSyncScheduled) {
+                window.__museInitialSyncScheduled = true;
+                setTimeout(function() {
+                  try { fetchQuotaDirect(false); } catch (e) {}
+                }, 1500);
+              }
+              // Deteksi nama sekali setelah halaman tenang.
+              setTimeout(function() { detectIdentity(); }, 2500);
+            })();
+        """
+        private const val PREFS_SWITCH_POS = "switch_button_pos"
+        private const val KEY_POS_X_FRAC = "x_frac"
+        private const val KEY_POS_Y_FRAC = "y_frac"
+
+        /**
+         * Enter di keyboard = baris baru (bukan kirim pesan).
+         * v0.11–v0.13 Enter malah mengirim pesan; atas permintaan
+         * user (2 Des) Enter dikembalikan ke perilaku normal:
+         * pindah baris. Pesan dikirim lewat tombol kirim di layar.
+         *
+         * muse.ai versi web memang mengirim pesan pakai Enter, jadi
+         * script ini menangkap Enter polos di kolom ketik (capture
+         * phase, sebelum handler halaman) lalu menyisipkan newline
+         * di posisi kursor. Dibatasi ke textarea + contenteditable
+         * (kolom chat) supaya Enter di kolom lain (misal kolom cari)
+         * tidak ikut diubah. Shift+Enter juga tetap newline
+         * (perilaku bawaan). Best-effort: struktur halaman muse.ai
+         * tidak didokumentasikan.
+         */
+        private const val ENTER_NEWLINE_JS = """
+            (function() {
+              if (window.__museEnterNewline) return;
+              window.__museEnterNewline = true;
+              function isComposer(el) {
+                if (!el) return false;
+                var tag = (el.tagName || '').toLowerCase();
+                if (tag === 'textarea') return true;
+                if (el.isContentEditable) return true;
+                return false;
+              }
+              function insertNewline(el) {
+                try {
+                  if (document.execCommand('insertText', false, '\n')) return;
+                } catch (e) {}
+                if (typeof el.selectionStart === 'number') {
+                  var s = el.selectionStart, e2 = el.selectionEnd;
+                  el.setRangeText('\n', s, e2, 'end');
+                  el.dispatchEvent(new Event('input', {bubbles:true}));
+                }
+              }
+              document.addEventListener('keydown', function(e) {
+                if (e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+                if (!isComposer(e.target)) return;
+                e.preventDefault();
+                e.stopPropagation();
+                insertNewline(e.target);
+              }, true);
+            })();
+        """
+
+        /**
+         * Notifikasi "Muse selesai menjawab" (v0.14, diperkuat v0.16,
+         * ditulis ulang v0.17).
+         *
+         * Pelajaran dari v0.15/v0.16: dua-duanya gagal total di HP user
+         * (notif live tidak pernah muncul) padahal izin nyala dan JS
+         * injeksi jalan (Enter jadi baris baru terbukti). Penyebabnya:
+         * deteksi lama menebak-nebak struktur DOM muse.ai — selector
+         * tombol Stop dan selector balasan asisten — dan ternyata
+         * keduanya tidak cocok dengan halaman aslinya.
+         *
+         * v0.17 tidak lagi menebak DOM. Sinyal utamanya adalah
+         * pertumbuhan teks halaman itu sendiri (tidak peduli elemen
+         * apa): saat Muse menjawab, teks di <main> (atau body) tumbuh
+         * terus; saat berhenti tumbuh ~3 detik (2x cek 1,5 detik),
+         * jawaban dianggap selesai. Teks harus tumbuh >20 karakter
+         * di 2 cek berurutan baru dianggap streaming (supaya render
+         * malas / perubahan kecil tidak dikira balasan baru). Cek
+         * pertama cuma mencatat panjang teks awal. Tombol Stop tetap
+         * dipakai sebagai sinyal tambahan (selector lebar v0.16):
+         * kalau tombol Stop pernah terlihat lalu hilang, notif
+         * langsung dikirim tanpa menunggu stabilisasi.
+         *
+         * Pengawasnya MutationObserver di body (dibatasi max 1x per
+         * 500 ms supaya innerText tidak dihitung tiap mutasi) +
+         * pengecekan ulang tiap 1,5 detik. Cuplikan notif tetap dari
+         * selector balasan asisten; kalau tidak ketemu, aplikasi
+         * menampilkan "Muse selesai menjawab".
+         */
+        private const val NOTIFY_JS = """
+            (function() {
+              if (window.__museNotifyBridge) return;
+              window.__museNotifyBridge = true;
+              var generating = false;
+              var stopSeen = false;
+              var lastLen = 0;
+              var stableChecks = 0;
+              var growthChecks = 0;
+              var initialized = false;
+              var lastRun = 0;
+              var startedNotified = false;
+              function notifyStarted() {
+                if (startedNotified) return;
+                startedNotified = true;
+                try { window.MuseNotifyBridge.onReplyStarted(); } catch (e) {}
+              }
+              function rootEl() {
+                try { return document.querySelector('main') || document.body; }
+                catch (e) { return document.body; }
+              }
+              function rootTextLen() {
+                try {
+                  var r = rootEl();
+                  var t = r ? (r.innerText || '') : '';
+                  return t.length;
+                } catch (e) { return 0; }
+              }
+              function stopPresent() {
+                var sels = [
+                  '[aria-label*="Stop" i]',
+                  '[aria-label*="Berhenti" i]',
+                  '[aria-label*="Hentikan" i]',
+                  '[title*="Stop" i]',
+                  '[title*="Berhenti" i]',
+                  '[title*="Hentikan" i]'
+                ];
+                for (var i = 0; i < sels.length; i++) {
+                  try { if (document.querySelector(sels[i])) return true; } catch (e) {}
+                }
+                var els = document.querySelectorAll('button, [role="button"]');
+                for (var j = 0; j < els.length; j++) {
+                  var t = (els[j].innerText || '').trim().toLowerCase();
+                  if (t === 'stop' || t === 'berhenti' || t === 'hentikan' ||
+                      t === 'stop generating' || t === 'batalkan') return true;
+                }
+                return false;
+              }
+              function lastReplyText() {
+                var sels = [
+                  '[data-message-author-role="assistant"]',
+                  '[data-role="assistant"]',
+                  '[class*="assistant"]'
+                ];
+                for (var i = 0; i < sels.length; i++) {
+                  var els = document.querySelectorAll(sels[i]);
+                  for (var j = els.length - 1; j >= 0; j--) {
+                    var t = (els[j].innerText || '').replace(/\s+/g, ' ').trim();
+                    if (t.length > 10) return t;
+                  }
+                }
+                return '';
+              }
+              function finish() {
+                generating = false;
+                stopSeen = false;
+                stableChecks = 0;
+                growthChecks = 0;
+                lastLen = 0;
+                startedNotified = false;
+                try { window.MuseNotifyBridge.onReplyFinished(lastReplyText().slice(0, 140)); } catch (e) {}
+              }
+              function check() {
+                var stop = stopPresent();
+                var len = rootTextLen();
+                if (!initialized) {
+                  initialized = true;
+                  lastLen = len;
+                  if (stop) { stopSeen = true; generating = true; }
+                  return;
+                }
+                if (stop) {
+                  stopSeen = true;
+                  generating = true;
+                  stableChecks = 0;
+                  growthChecks = 0;
+                  lastLen = len;
+                  notifyStarted();
+                  return;
+                }
+                if (generating && stopSeen) { finish(); return; }
+                var growth = len - lastLen;
+                if (growth > 0) {
+                  lastLen = len;
+                  stableChecks = 0;
+                  if (growth > 20) {
+                    growthChecks++;
+                    if (growthChecks >= 2) {
+                      generating = true;
+                      notifyStarted();
+                    }
+                  }
+                  return;
+                }
+                if (growth < 0) { lastLen = len; stableChecks = 0; return; }
+                if (generating) {
+                  stableChecks++;
+                  if (stableChecks >= 2) finish();
+                } else {
+                  growthChecks = 0;
+                }
+              }
+              function checkThrottled() {
+                var now = Date.now();
+                if (now - lastRun < 500) return;
+                lastRun = now;
+                check();
+              }
+              new MutationObserver(checkThrottled).observe(document.body, {
+                childList: true, subtree: true, characterData: true
+              });
+              setInterval(check, 1500);
+            })();
+        """
+
+        /**
+         * Download file APAPUN dari halaman web, termasuk yang
+         * DownloadManager tidak bisa ambil:
+         *
+         * - Link blob: (dipakai chat untuk lampiran, termasuk APK yang
+         *   dikirim di chat): ditangkap saat diklik, isinya diambil
+         *   lewat fetch lalu dikirim ke aplikasi sebagai base64.
+         * - Link dengan atribut download juga dicatat namanya supaya
+         *   fallback DownloadListener tahu nama file aslinya.
+         *
+         * Link http/https biasa TIDAK disentuh script ini — tetap
+         * lewat DownloadManager (lebih hemat memori untuk file besar).
+         * Batasan: isi file lewat bridge (base64) — file yang sangat
+         * besar (ratusan MB) bisa lambat; link blob: yang sudah
+         * dicabut halamannya sebelum fetch jalan juga gagal.
+         */
+        private const val DOWNLOAD_BRIDGE_JS = """
+            (function() {
+              if (window.__museDownloadBridge) return;
+              window.__museDownloadBridge = true;
+              document.addEventListener('click', function(e) {
+                var a = e.target && e.target.closest ? e.target.closest('a') : null;
+                if (a) {
+                  window.__lastAnchor = {
+                    href: a.getAttribute('href') || '',
+                    download: a.getAttribute('download') || ''
+                  };
+                }
+              }, true);
+              document.addEventListener('click', function(e) {
+                var a = e.target && e.target.closest ? e.target.closest('a') : null;
+                if (!a) return;
+                var href = a.getAttribute('href') || '';
+                if (href.indexOf('blob:') !== 0) return;
+                e.preventDefault();
+                e.stopPropagation();
+                var filename = a.getAttribute('download') || 'download';
+                window.__museFetchAndSend(href, filename);
+              }, true);
+              window.__museFetchAndSend = function(url, filename) {
+                fetch(url, { credentials: 'include' }).then(function(r) {
+                  if (!r.ok) throw new Error('HTTP ' + r.status);
+                  return r.blob();
+                }).then(function(blob) {
+                  var reader = new FileReader();
+                  reader.onloadend = function() {
+                    var base64 = String(reader.result || '').split(',')[1] || '';
+                    window.MuseDownloadBridge.onFileData(
+                      base64, filename, blob.type || 'application/octet-stream');
+                  };
+                  reader.onerror = function() {
+                    window.MuseDownloadBridge.onFileError('gagal membaca file');
+                  };
+                  reader.readAsDataURL(blob);
+                }).catch(function(err) {
+                  window.MuseDownloadBridge.onFileError(
+                    String(err && err.message || err));
+                });
+              };
+            })();
+        """
+    }
+
+    /** Satu permintaan download yang menunggu izin tulis (Android 9 saja). */
+    private data class DownloadRequest(
+        val url: String,
+        val userAgent: String,
+        val contentDisposition: String,
+        val mimetype: String,
+    )
+}
+
+// Satu subclass per akun — WAJIB beda class, bukan activity-alias.
+// Alasannya: MainActivity memakai FLAG_ACTIVITY_REORDER_TO_FRONT, dan
+// Android mencocokkan activity yang sudah jalan lewat "real activity"
+// (class target), bukan lewat alias. Kalau ketiga akun berbagi satu
+// class MuseActivity, tap "Dhy" malah memajukan instance Elio yang
+// sudah kebuka duluan — persis bug yang dilaporkan 1 Des 16:24.
+// Dengan class beda, tiap akun dicocokkan ke instance-nya sendiri.
+class MuseDhyActivity : MuseActivity()
+class MuseElioActivity : MuseActivity()
+class MuseMyonActivity : MuseActivity()
+class MuseAcc04Activity : MuseActivity()
+class MuseAcc05Activity : MuseActivity()
+class MuseAcc06Activity : MuseActivity()
+class MuseAcc07Activity : MuseActivity()
+class MuseAcc08Activity : MuseActivity()
+class MuseAcc09Activity : MuseActivity()
+class MuseAcc10Activity : MuseActivity()
+class MuseAcc11Activity : MuseActivity()
+class MuseAcc12Activity : MuseActivity()
+class MuseAcc13Activity : MuseActivity()
+class MuseAcc14Activity : MuseActivity()
+class MuseAcc15Activity : MuseActivity()

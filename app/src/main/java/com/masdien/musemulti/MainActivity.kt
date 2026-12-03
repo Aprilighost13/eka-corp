@@ -1,0 +1,991 @@
+package com.masdien.musemulti
+
+import android.app.AlertDialog
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.net.Uri
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Bundle
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Menu utama: daftar akun (dinamis, dari AccountStore) + tombol
+ * tambah akun. Jalan di proses utama — TIDAK membuat WebView.
+ *
+ * Switch akun = bawa Activity akun itu ke depan
+ * (FLAG_ACTIVITY_REORDER_TO_FRONT) supaya prosesnya tetap hidup dan
+ * session-nya kesimpen, tanpa login ulang.
+ */
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var listLayout: LinearLayout
+
+    /** Slot yang sedang menunggu hasil pemilih foto (Eka Corp). */
+    private var pendingPhotoSlotId: String? = null
+
+    /**
+     * Pemilih foto per akun (Eka Corp): hasil Uri disalin ke internal
+     * storage lewat saveAccountPhoto(), jadi tidak tergantung izin
+     * akses Uri dari aplikasi galeri sesudahnya.
+     */
+    private val photoPicker =
+        registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+            val slotId = pendingPhotoSlotId
+            pendingPhotoSlotId = null
+            if (uri != null && slotId != null) {
+                if (saveAccountPhoto(slotId, uri)) {
+                    Toast.makeText(this, "Foto akun diperbarui", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "Gagal menyimpan foto", Toast.LENGTH_SHORT).show()
+                }
+                refresh()
+            }
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Izin notifikasi (Android 13+): tanpa ini, notif "Muse
+        // selesai menjawab" tidak tampil. Diminta sekali di awal;
+        // kalau ditolak, aplikasi tetap jalan normal, cuma tidak
+        // ada notif. Izin bisa dihidupkan lagi dari Pengaturan HP.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                this,
+                android.Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                REQUEST_POST_NOTIFICATIONS,
+            )
+        }
+        listLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(ContextCompat.getColor(context, R.color.app_background))
+            addView(
+                listLayout,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+        setContentView(scroll)
+        // Cek update otomatis (v0.21): maksimal 1x/hari, di thread
+        // background, gagal diam-diam. Kalau ada update, banner
+        // tampil lewat refresh() di onResume.
+        Thread {
+            val result = UpdateChecker.checkNow(this, force = false)
+            if (result is UpdateChecker.CheckResult.UpdateAvailable) {
+                runOnUiThread { refresh() }
+            }
+        }.start()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refresh()
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun refresh() {
+        listLayout.removeAllViews()
+        val pad = dp(20)
+        listLayout.setPadding(pad, dp(32), pad, pad)
+
+        // Header (v0.23): logo + judul saja, tanpa paragraf deskripsi
+        // panjang — dashboard langsung ke isi. Subtitle memuat versi
+        // aplikasi supaya gampang disebut saat lapor bug.
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val logo = TextView(this).apply {
+            text = "M"
+            textSize = 26f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = ContextCompat.getDrawable(context, R.drawable.bg_logo)
+            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56))
+        }
+        val titles = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), 0, 0, 0)
+        }
+        val title = TextView(this).apply {
+            text = "Eka Corp"
+            textSize = 24f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+        }
+        val subtitle = TextView(this).apply {
+            text = "Multi-Account · v${BuildConfig.VERSION_NAME}"
+            textSize = 13f
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+        }
+        titles.addView(title)
+        titles.addView(subtitle)
+        header.addView(logo)
+        header.addView(titles)
+        listLayout.addView(header)
+
+        val accounts = AccountStore.load(this)
+
+        // Ringkasan dashboard (v0.23): 4 tile statistik berjajar —
+        // angka besar tebal + label kecil. Menggantikan 1 baris teks
+        // panjang v0.20 yang susah dibaca sekilas.
+        val statsBySlot = accounts.associate { (slotId, _) ->
+            slotId to DashboardStore.getStats(this, slotId)
+        }
+        val onlineCount = statsBySlot.values.count { it.loggedIn }
+        val repliesTodayTotal = statsBySlot.values.sumOf { it.repliesToday }
+        val unreadTotal = statsBySlot.values.sumOf { it.unread }
+        val summaryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val tileValues = listOf(
+            Triple(
+                accounts.size.toString(),
+                "Akun",
+                ContextCompat.getColor(this, R.color.text_primary),
+            ),
+            Triple(
+                onlineCount.toString(),
+                "Online",
+                ContextCompat.getColor(this, R.color.badge_online),
+            ),
+            Triple(
+                repliesTodayTotal.toString(),
+                "Balasan",
+                ContextCompat.getColor(this, R.color.text_primary),
+            ),
+            Triple(
+                unreadTotal.toString(),
+                "Belum dibaca",
+                if (unreadTotal > 0) ContextCompat.getColor(this, R.color.accent)
+                else ContextCompat.getColor(this, R.color.text_primary),
+            ),
+        )
+        tileValues.forEachIndexed { index, (value, label, valueColor) ->
+            val tileParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                1f,
+            ).apply {
+                if (index > 0) marginStart = dp(4)
+                if (index < tileValues.size - 1) marginEnd = dp(4)
+            }
+            summaryRow.addView(makeStatTile(value, label, valueColor), tileParams)
+        }
+        val summaryParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            topMargin = dp(20)
+            bottomMargin = dp(20)
+        }
+        listLayout.addView(summaryRow, summaryParams)
+
+        // Banner "Update tersedia" (v0.21): dari cache cek terakhir.
+        // Cuma tag versi + tombol Download. Download membuka URL APK
+        // di browser (alir instalasi sistem, user yang mengonfirmasi).
+        // TIDAK PERNAH download/instal diam-diam.
+        val cachedUpdate = UpdateChecker.cachedUpdate(this)
+        if (cachedUpdate != null &&
+            UpdateChecker.isNewer(cachedUpdate.tag, BuildConfig.VERSION_NAME)
+        ) {
+            val banner = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = ContextCompat.getDrawable(context, R.drawable.bg_account_card)
+                setPadding(dp(16), dp(12), dp(16), dp(12))
+            }
+            val bannerText = TextView(this).apply {
+                text = "Update tersedia ${cachedUpdate.tag}"
+                textSize = 15f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1f,
+                )
+            }
+            val downloadButton = Button(this).apply {
+                text = "Download"
+                isAllCaps = false
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                background = ContextCompat.getDrawable(context, R.drawable.bg_add_button)
+                setPadding(dp(16), dp(8), dp(16), dp(8))
+                setOnClickListener {
+                    try {
+                        startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(cachedUpdate.apkUrl)),
+                        )
+                    } catch (_: Exception) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Tidak bisa membuka link download",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            }
+            banner.addView(bannerText)
+            banner.addView(downloadButton)
+            val bannerParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(20) }
+            listLayout.addView(banner, bannerParams)
+        }
+
+        // Label section
+        val section = TextView(this).apply {
+            text = "AKUN SAYA"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            letterSpacing = 0.08f
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            setPadding(0, 0, 0, dp(12))
+        }
+        listLayout.addView(section)
+
+        // State kosong: belum ada akun sama sekali
+        if (accounts.isEmpty()) {
+            val empty = TextView(this).apply {
+                text = "Belum ada akun. Tambah akun Muse dulu di bawah."
+                textSize = 14f
+                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                setPadding(0, 0, 0, dp(12))
+            }
+            listLayout.addView(empty)
+        }
+
+        // Kartu akun (dashboard v0.23): warna + nama + badge status
+        // + mini-stat + bar token + aksi cepat + Cek token.
+        // TANPA cuplikan balasan terakhir
+        // (dihapus atas permintaan user 2 Des 21:04).
+        val avatarColors = listOf(
+            R.color.avatar_1,
+            R.color.avatar_2,
+            R.color.avatar_3,
+            R.color.avatar_4,
+            R.color.avatar_5,
+        )
+        val rippleOut = TypedValue()
+        theme.resolveAttribute(android.R.attr.selectableItemBackground, rippleOut, true)
+        // Urutan kartu: akun yang terakhir dibuka (AKTIF) dulu, lalu
+        // yang ada belum dibaca (paling banyak dulu), lalu sisanya
+        // berdasarkan terakhir dibuka.
+        val activeSlotId = accounts
+            .maxByOrNull { statsBySlot[it.first]?.lastOpenedAt ?: 0L }
+            ?.first
+            ?.takeIf { (statsBySlot[it]?.lastOpenedAt ?: 0L) > 0L }
+        val sortedAccounts = accounts.sortedWith(
+            compareByDescending<Pair<String, String>> { it.first == activeSlotId }
+                .thenByDescending { (statsBySlot[it.first]?.unread ?: 0) > 0 }
+                .thenByDescending { statsBySlot[it.first]?.unread ?: 0 }
+                .thenByDescending { statsBySlot[it.first]?.lastOpenedAt ?: 0L },
+        )
+        sortedAccounts.forEach { (slotId, name) ->
+            val slot = AccountRegistry.slotById(slotId) ?: return@forEach
+            val stats = statsBySlot[slotId] ?: DashboardStore.Stats()
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = ContextCompat.getDrawable(context, R.drawable.bg_account_card)
+                isClickable = true
+                isFocusable = true
+                setPadding(dp(16), dp(14), dp(16), dp(14))
+                setOnClickListener { openAccount(slot.activity) }
+                // Long-press: menu akun (ubah nama / ubah warna /
+                // hapus akun).
+                setOnLongClickListener { showAccountMenu(slotId, name); true }
+            }
+            if (rippleOut.resourceId != 0) {
+                card.foreground = ContextCompat.getDrawable(this, rippleOut.resourceId)
+            }
+
+            // Baris 1: avatar warna + nama + badge status + AKTIF.
+            val topRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val slotIndex = AccountRegistry.slots.indexOf(slot)
+            val colorIndex = stats.colorIndex
+            val avatarColorRes = avatarColors[
+                if (colorIndex in avatarColors.indices) colorIndex
+                else (if (slotIndex >= 0) slotIndex else 0) % avatarColors.size
+            ]
+            val avatarColor = ContextCompat.getColor(this, avatarColorRes)
+            // Eka Corp: foto akun bila ada, fallback avatar huruf.
+            val avatar = makeAccountAvatar(slotId, name, avatarColor)
+            val nameView = TextView(this).apply {
+                text = name
+                textSize = 17f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                ellipsize = TextUtils.TruncateAt.END
+                maxLines = 1
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1f,
+                )
+                setPadding(dp(16), 0, dp(4), 0)
+            }
+            val statusPill = makePill(
+                if (stats.loggedIn) "Online" else "Perlu login",
+                ContextCompat.getColor(
+                    this,
+                    if (stats.loggedIn) R.color.badge_online else R.color.badge_offline,
+                ),
+            )
+            topRow.addView(avatar)
+            topRow.addView(nameView)
+            topRow.addView(statusPill)
+            if (slotId == activeSlotId) {
+                topRow.addView(
+                    makePill(
+                        "AKTIF",
+                        ContextCompat.getColor(this, R.color.accent),
+                    ),
+                )
+            }
+            val deleteView = TextView(this).apply {
+                text = "×"
+                textSize = 22f
+                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                gravity = Gravity.CENTER
+                setPadding(dp(12), dp(8), 0, dp(8))
+                setOnClickListener { showDeleteDialog(slotId, name) }
+            }
+            topRow.addView(deleteView)
+            card.addView(topRow)
+
+            // Subtitle nama terdeteksi + pill status sesi (v0.28):
+            // nama akun dari judul tab "Chat — <nama>" — HANYA
+            // subtitle, nama manual di atas tetap label utama (kalau
+            // sama persis, tidak ditampilkan dua kali). Status sesi
+            // dari /api/session (VM state + kedaluwarsa) sebagai info
+            // TAMBAHAN; badge Online/Perlu login yang sudah ada
+            // tidak diubah. Kalau belum terdeteksi apa-apa, kartu
+            // tampil seperti sebelumnya.
+            val acct = DashboardStore.getAccountInfo(this, slotId)
+            val detected = acct.detectedName
+            if (detected.isNotEmpty() && !detected.equals(name, ignoreCase = true)) {
+                val detectedView = TextView(this).apply {
+                    text = detected
+                    textSize = 12f
+                    setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(dp(64), dp(2), 0, 0)
+                }
+                card.addView(detectedView)
+            }
+            if (acct.sessionExpired) {
+                val expiredRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(dp(64), dp(6), 0, 0)
+                }
+                expiredRow.addView(
+                    makePill(
+                        "Sesi kedaluwarsa",
+                        ContextCompat.getColor(this, R.color.badge_offline),
+                    ),
+                )
+                card.addView(expiredRow)
+            } else if (acct.vmState.isNotEmpty()) {
+                val vmRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(dp(64), dp(6), 0, 0)
+                }
+                val vmText = if (acct.vmName.isNotEmpty() &&
+                    !acct.vmName.equals(acct.vmState, ignoreCase = true)
+                ) {
+                    "${acct.vmState} • ${acct.vmName}"
+                } else {
+                    acct.vmState
+                }
+                vmRow.addView(
+                    makePill(
+                        vmText,
+                        ContextCompat.getColor(this, R.color.text_secondary),
+                    ),
+                )
+                card.addView(vmRow)
+            }
+
+            // Baris 2 (v0.23): 3 mini-stat — nilai tebal + label kecil,
+            // menggantikan 1 baris teks panjang yang susah dibaca.
+            val miniStats = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(12), 0, dp(2))
+            }
+            val miniValues = listOf(
+                Triple(
+                    stats.repliesToday.toString(),
+                    "Balasan hari ini",
+                    ContextCompat.getColor(this, R.color.text_primary),
+                ),
+                Triple(
+                    stats.unread.toString(),
+                    "Belum dibaca",
+                    if (stats.unread > 0) ContextCompat.getColor(this, R.color.accent)
+                    else ContextCompat.getColor(this, R.color.text_primary),
+                ),
+                Triple(
+                    formatLastOpened(stats.lastOpenedAt),
+                    "Terakhir dibuka",
+                    ContextCompat.getColor(this, R.color.text_primary),
+                ),
+            )
+            miniValues.forEach { (miniValue, miniLabel, miniColor) ->
+                val col = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    val valueView = TextView(context).apply {
+                        text = miniValue
+                        textSize = 14f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(miniColor)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    }
+                    val labelView = TextView(context).apply {
+                        text = miniLabel
+                        textSize = 11f
+                        setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                    }
+                    addView(valueView)
+                    addView(labelView)
+                }
+                miniStats.addView(
+                    col,
+                    LinearLayout.LayoutParams(
+                        0,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        1f,
+                    ),
+                )
+            }
+            card.addView(miniStats)
+
+            // Baris token (v0.23): persen sisa + bar warna + teks reset.
+            // Kalau belum pernah terbaca: "Token: belum terbaca" —
+            // jangan tampilkan angka palsu. Nilai dibaca dari layar
+            // Usage akun itu (lihat TOKEN_JS di MuseActivity).
+            val token = DashboardStore.getToken(this, slotId)
+            if (token.remainingPct < 0) {
+                val tokenUnknown = TextView(this).apply {
+                    text = "Token: belum terbaca — ketuk Cek token di bawah"
+                    textSize = 12f
+                    setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                    setPadding(0, dp(6), 0, dp(8))
+                }
+                card.addView(tokenUnknown)
+            } else {
+                val tokenColor = when {
+                    token.remainingPct > 50 ->
+                        ContextCompat.getColor(this, R.color.badge_online)
+                    token.remainingPct >= 20 ->
+                        ContextCompat.getColor(this, R.color.token_warn)
+                    else -> ContextCompat.getColor(this, R.color.badge_offline)
+                }
+                val tokenRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(6), 0, dp(2))
+                }
+                val tokenLabel = TextView(this).apply {
+                    text = "Token"
+                    textSize = 12f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                    setPadding(0, 0, dp(8), 0)
+                }
+                val tokenBar = ProgressBar(
+                    this,
+                    null,
+                    android.R.attr.progressBarStyleHorizontal,
+                ).apply {
+                    max = 100
+                    progress = token.remainingPct
+                    progressTintList = ColorStateList.valueOf(tokenColor)
+                    progressBackgroundTintList = ColorStateList.valueOf(
+                        ContextCompat.getColor(context, R.color.surface_border),
+                    )
+                    layoutParams = LinearLayout.LayoutParams(0, dp(6), 1f)
+                }
+                val tokenPct = TextView(this).apply {
+                    text = "${token.remainingPct}% sisa"
+                    textSize = 12f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(tokenColor)
+                    setPadding(dp(8), 0, 0, 0)
+                }
+                tokenRow.addView(tokenLabel)
+                tokenRow.addView(tokenBar)
+                tokenRow.addView(tokenPct)
+                card.addView(tokenRow)
+                val tokenDetail = buildString {
+                    if (token.resetText.isNotEmpty()) append(token.resetText)
+                    if (token.extraText.isNotEmpty()) {
+                        if (isNotEmpty()) append(" • ")
+                        append(token.extraText)
+                    }
+                }
+                if (tokenDetail.isNotEmpty()) {
+                    val tokenDetailView = TextView(this).apply {
+                        text = tokenDetail
+                        textSize = 11f
+                        setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        setPadding(0, dp(2), 0, dp(8))
+                    }
+                    card.addView(tokenDetailView)
+                }
+            }
+
+            // Baris 3: aksi cepat.
+            val actionsRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(4), 0, 0)
+            }
+            val openButton = Button(this).apply {
+                text = "Buka"
+                isAllCaps = false
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                background = ContextCompat.getDrawable(context, R.drawable.bg_add_button)
+                setPadding(0, dp(8), 0, dp(8))
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1f,
+                ).apply { marginEnd = dp(6) }
+                setOnClickListener { openAccount(slot.activity) }
+            }
+            val muteButton = Button(this).apply {
+                text = if (stats.muted) "🔕 Dibisukan" else "🔔 Bisukan"
+                isAllCaps = false
+                textSize = 13f
+                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                background = ContextCompat.getDrawable(context, R.drawable.bg_action_secondary)
+                setPadding(0, dp(8), 0, dp(8))
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1f,
+                ).apply { marginStart = dp(6) }
+                setOnClickListener {
+                    DashboardStore.setMuted(this@MainActivity, slotId, !stats.muted)
+                    refresh()
+                }
+            }
+            actionsRow.addView(openButton)
+            actionsRow.addView(muteButton)
+            card.addView(actionsRow)
+
+            // Baris 4 (v0.23, diperbaiki v0.24, v0.25): "Cek token" —
+            // buka sesi akun ini lalu pandu klik Settings → General/
+            // Umum untuk membaca meter token. User TIDAK dipindahkan
+            // dari chat kecuali menekan tombol ini.
+            val tokenButton = Button(this).apply {
+                text = "Cek token"
+                isAllCaps = false
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(context, R.color.accent))
+                background = ContextCompat.getDrawable(context, R.drawable.bg_action_secondary)
+                setPadding(0, dp(10), 0, dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(8) }
+                setOnClickListener { openAccount(slot.activity, usage = true) }
+            }
+            card.addView(tokenButton)
+
+            val cardParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(12) }
+            listLayout.addView(card, cardParams)
+        }
+
+        // Tombol tambah akun
+        val addButton = Button(this).apply {
+            text = "＋ Tambah akun Muse"
+            isAllCaps = false
+            textSize = 16f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            background = ContextCompat.getDrawable(context, R.drawable.bg_add_button)
+            setPadding(0, dp(16), 0, dp(16))
+            setOnClickListener { showAddDialog() }
+        }
+        val addParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(8) }
+        listLayout.addView(addButton, addParams)
+
+        // Periksa update manual (v0.21): memaksa cek ke GitHub.
+        // Hasil: toast "Update tersedia vX.XX" / "Sudah versi terbaru";
+        // gagal (offline) = diam, sesuai spek.
+        val checkUpdateButton = Button(this).apply {
+            text = "Periksa update"
+            isAllCaps = false
+            textSize = 14f
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            background = ContextCompat.getDrawable(context, R.drawable.bg_action_secondary)
+            setPadding(0, dp(12), 0, dp(12))
+            setOnClickListener { v ->
+                val btn = v as Button
+                btn.text = "Memeriksa update…"
+                btn.isEnabled = false
+                Thread {
+                    val result = UpdateChecker.checkNow(this@MainActivity, force = true)
+                    runOnUiThread {
+                        btn.text = "Periksa update"
+                        btn.isEnabled = true
+                        when (result) {
+                            is UpdateChecker.CheckResult.UpdateAvailable -> {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Update tersedia ${result.info.tag}",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                                refresh()
+                            }
+                            UpdateChecker.CheckResult.UpToDate -> Toast.makeText(
+                                this@MainActivity,
+                                "Sudah versi terbaru",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            else -> { /* Gagal (offline / error API): diam. */ }
+                        }
+                    }
+                }.start()
+            }
+        }
+        val checkUpdateParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(8) }
+        listLayout.addView(checkUpdateButton, checkUpdateParams)
+
+        // Footer
+        val footer = TextView(this).apply {
+            text = "Maksimal ${AccountRegistry.slots.size} akun · tiap akun punya proses & cookie sendiri"
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            setPadding(0, dp(20), 0, 0)
+        }
+        listLayout.addView(footer)
+
+        // Badge ikon launcher (v0.21): sinkronkan setiap kali dashboard
+        // digambar ulang (dibuka, bisukan diubah, akun dihapus).
+        BadgeHelper.syncBadge(this)
+    }
+
+    /** File foto satu akun di internal storage (Eka Corp). */
+    private fun accountPhotoFile(slotId: String): File =
+        File(File(filesDir, "account_photos"), "$slotId.jpg")
+
+    /** Salin foto yang dipilih ke internal storage. true bila berhasil. */
+    private fun saveAccountPhoto(slotId: String, uri: Uri): Boolean {
+        return try {
+            val file = accountPhotoFile(slotId)
+            file.parentFile?.mkdirs()
+            val input = contentResolver.openInputStream(uri) ?: return false
+            input.use { stream ->
+                FileOutputStream(file).use { out -> stream.copyTo(out) }
+            }
+            file.isFile && file.length() > 0
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** Hapus file foto satu akun (dipanggil saat akun dihapus). */
+    private fun deleteAccountPhoto(slotId: String) {
+        try {
+            accountPhotoFile(slotId).delete()
+        } catch (_: Exception) {
+            // Abaikan — akunnya sendiri sudah terhapus dari daftar.
+        }
+    }
+
+    /** Buka pemilih foto untuk satu akun. */
+    private fun pickAccountPhoto(slotId: String) {
+        pendingPhotoSlotId = slotId
+        try {
+            photoPicker.launch("image/*")
+        } catch (_: Exception) {
+            pendingPhotoSlotId = null
+            Toast.makeText(this, "Tidak ada aplikasi pemilih foto", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /**
+     * Avatar kartu akun (Eka Corp): foto akun berbentuk lingkaran
+     * bila file fotonya ada dan bisa dibaca; kalau tidak, avatar
+     * huruf berwarna seperti sebelumnya.
+     */
+    private fun makeAccountAvatar(slotId: String, name: String, avatarColor: Int): View {
+        val photoFile = accountPhotoFile(slotId)
+        val bitmap = if (photoFile.isFile) {
+            try {
+                BitmapFactory.decodeFile(photoFile.absolutePath)
+            } catch (_: Exception) {
+                null
+            }
+        } else {
+            null
+        }
+        if (bitmap != null) {
+            return ImageView(this).apply {
+                setImageBitmap(bitmap)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                contentDescription = name
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(avatarColor)
+                }
+                clipToOutline = true
+                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+            }
+        }
+        return TextView(this).apply {
+            text = name.firstOrNull()?.uppercase() ?: "?"
+            textSize = 20f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(avatarColor)
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+        }
+    }
+
+    /** Satu tile statistik ringkasan (v0.23): angka besar + label kecil. */
+    private fun makeStatTile(value: String, label: String, valueColor: Int): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            background = ContextCompat.getDrawable(context, R.drawable.bg_stat_tile)
+            setPadding(dp(4), dp(12), dp(4), dp(12))
+            val valueView = TextView(context).apply {
+                text = value
+                textSize = 20f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(valueColor)
+                gravity = Gravity.CENTER
+            }
+            val labelView = TextView(context).apply {
+                text = label
+                textSize = 11f
+                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                gravity = Gravity.CENTER
+                setPadding(0, dp(2), 0, 0)
+            }
+            addView(valueView)
+            addView(labelView)
+        }
+    }
+
+    /** Badge kecil berbentuk pil (status Online / Perlu login / AKTIF). */
+    private fun makePill(text: String, color: Int): TextView {
+        return TextView(this).apply {
+            this.text = text
+            textSize = 11f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(color)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(6) }
+        }
+    }
+
+    /** "Terakhir dibuka": jam kalau hari ini, "Kemarin jam" kalau
+     * kemarin, tanggal kalau lebih lama. */
+    private fun formatLastOpened(millis: Long): String {
+        if (millis <= 0L) return "belum pernah"
+        val timeFmt = SimpleDateFormat("HH:mm", Locale("id"))
+        val dateFmt = SimpleDateFormat("d MMM", Locale("id"))
+        val startOfToday = (Calendar.getInstance() as Calendar).apply {
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val startOfYesterday = startOfToday - 24L * 60L * 60L * 1000L
+        return when {
+            millis >= startOfToday -> timeFmt.format(Date(millis))
+            millis >= startOfYesterday -> "Kemarin ${timeFmt.format(Date(millis))}"
+            else -> dateFmt.format(Date(millis))
+        }
+    }
+
+    /** Long-press kartu akun: ubah nama / pilih foto / ubah warna / hapus akun. */
+    private fun showAccountMenu(slotId: String, name: String) {
+        val items = arrayOf("Ubah nama", "Pilih / ganti foto", "Ubah warna", "Hapus akun")
+        AlertDialog.Builder(this)
+            .setTitle(name)
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> showRenameDialog(slotId, name)
+                    1 -> pickAccountPhoto(slotId)
+                    2 -> showColorDialog(slotId, name)
+                    3 -> showDeleteDialog(slotId, name)
+                }
+            }
+            .show()
+    }
+
+    private fun showColorDialog(slotId: String, name: String) {
+        val colorNames = arrayOf("Biru", "Teal", "Oranye", "Merah muda", "Ungu")
+        val current = DashboardStore.getStats(this, slotId).colorIndex
+        AlertDialog.Builder(this)
+            .setTitle("Warna akun $name")
+            .setSingleChoiceItems(colorNames, current) { dialog, which ->
+                DashboardStore.setColorIndex(this, slotId, which)
+                refresh()
+                dialog.dismiss()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun showAddDialog() {
+        val input = EditText(this).apply {
+            hint = "Nama profil, mis. Dhy"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Tambah akun Muse")
+            .setMessage("Nama profil bebas, sesuai keinginan sendiri. Akun baru dapat slot proses sendiri, loginnya tidak akan menimpa akun lain.")
+            .setView(input)
+            .setPositiveButton("Tambah & buka") { _, _ ->
+                val name = input.text.toString().trim()
+                if (name.isEmpty()) {
+                    Toast.makeText(this, "Isi dulu namanya", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val slotId = AccountStore.addAccount(this, name)
+                if (slotId == null) {
+                    Toast.makeText(
+                        this,
+                        "Slot penuh — maksimal ${AccountRegistry.slots.size} akun",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    return@setPositiveButton
+                }
+                val slot = AccountRegistry.slotById(slotId)!!
+                refresh()
+                openAccount(slot.activity)
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun showRenameDialog(slotId: String, name: String) {
+        val input = EditText(this).apply {
+            setText(name)
+            selectAll()
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Ubah nama akun")
+            .setMessage("Nama ini yang tampil di menu utama. Biasanya nama akun Muse yang login di sesi ini.")
+            .setView(input)
+            .setPositiveButton("Simpan") { _, _ ->
+                val newName = input.text.toString().trim()
+                if (newName.isEmpty()) {
+                    Toast.makeText(this, "Nama tidak boleh kosong", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                AccountStore.renameAccount(this, slotId, newName)
+                refresh()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun showDeleteDialog(slotId: String, name: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Hapus akun $name?")
+            .setMessage("Akun dihapus dari daftar dan sesi loginnya ikut kehapus. Kalau nanti ditambah lagi, harus login ulang.")
+            .setPositiveButton("Hapus") { _, _ ->
+                AccountStore.removeAccount(this, slotId)
+                AccountStore.deleteAccountData(this, slotId)
+                DashboardStore.clearSlot(this, slotId)
+                deleteAccountPhoto(slotId)
+                refresh()
+                Toast.makeText(this, "Akun $name dihapus", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun openAccount(
+        activity: Class<out MuseActivity>,
+        usage: Boolean = false,
+    ) {
+        val intent = Intent(this, activity).apply {
+            addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            if (usage) putExtra(MuseActivity.EXTRA_USAGE, true)
+        }
+        startActivity(intent)
+    }
+
+    companion object {
+        private const val REQUEST_POST_NOTIFICATIONS = 3001
+    }
+}
