@@ -1,0 +1,70 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+// Signing release pakai keystore tetap (bukan debug key yang tiap
+// run CI dibuat baru). keystore.properties dibuat workflow dari
+// GitHub Secrets; kalau file-nya tidak ada (build lokal), release
+// dibangun tanpa signing (unsigned).
+def keystorePropertiesFile = rootProject.file("keystore.properties")
+def keystoreProperties = new Properties()
+if (keystorePropertiesFile.exists()) {
+    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+}
+
+android {
+    namespace = "com.masdien.musemulti"
+    compileSdk = 35
+
+    // BuildConfig (dipakai UpdateChecker + banner: VERSION_NAME) —
+    // AGP 8+ tidak men-generate-nya secara default.
+    buildFeatures {
+        buildConfig = true
+    }
+
+    defaultConfig {
+        applicationId = "com.ekacorp.muse"
+        // API 28 = batas bawah WebView.setDataDirectorySuffix().
+        minSdk = 28
+        targetSdk = 35
+        versionCode = 1
+        versionName = "0.1"
+    }
+
+    signingConfigs {
+        release {
+            // storeFile di-resolve dari ROOT project — keystore.properties
+            // + release.keystore ditulis workflow di root repo, bukan di app/.
+            storeFile = keystoreProperties["storeFile"] ? rootProject.file(keystoreProperties["storeFile"]) : null
+            storePassword = keystoreProperties["storePassword"]
+            keyAlias = keystoreProperties["keyAlias"]
+            keyPassword = keystoreProperties["keyPassword"]
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled = false
+            if (keystorePropertiesFile.exists()) {
+                signingConfig = signingConfigs.release
+            }
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+}
+
+dependencies {
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("androidx.activity:activity:1.9.0")
+}
