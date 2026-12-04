@@ -1042,6 +1042,47 @@ open class MuseActivity : AppCompatActivity() {
             CallStore.setAvailable(this@MuseActivity, slotId, available)
         }
 
+        /** Permintaan persetujuan yang sedang tampil di sesi ini
+         * (v0.5, dari detectApproval di TOKEN_JS). Statusnya
+         * SELALU disimpan di ApprovalStore (dipakai indikator
+         * dashboard), apa pun foreground/bisu. Notif khusus hanya
+         * dimunculkan bila sesi tidak sedang dibuka dan akun
+         * tidak dibisukan — pola sama seperti onReplyFinished.
+         * Saat pending hilang, notif persetujuan akun ini
+         * dibatalkan. */
+        @JavascriptInterface
+        fun onApprovalDetected(pending: Boolean, snippet: String) {
+            val slotId =
+                AccountRegistry.slots.firstOrNull {
+                    it.activity == this@MuseActivity::class.java
+                }?.id ?: return
+            ApprovalStore.setPending(this@MuseActivity, slotId, pending)
+            val slotIndex =
+                AccountRegistry.slots.indexOfFirst {
+                    it.activity == this@MuseActivity::class.java
+                }
+            if (slotIndex < 0) return
+            if (!pending) {
+                NotificationHelper.cancelApproval(this@MuseActivity, slotIndex)
+                return
+            }
+            if (isForeground) return
+            // Akun yang dibisukan tidak memunculkan notifikasi.
+            if (DashboardStore.getStats(this@MuseActivity, slotId).muted) return
+            val name = AccountStore.load(this@MuseActivity)
+                .firstOrNull { (id, _) ->
+                    AccountRegistry.slotById(id)?.activity ==
+                        this@MuseActivity::class.java
+                }?.second ?: "Muse"
+            NotificationHelper.notifyApproval(
+                this@MuseActivity,
+                name,
+                slotIndex,
+                snippet.trim(),
+                this@MuseActivity::class.java,
+            )
+        }
+
         /** Hasil pencarian tombol panggilan (v0.4, dari
          * __museStartCall): ketemu = tombol sudah ditekan (atau
          * panggilan memang sedang berjalan) dan tidak ada yang
@@ -2109,6 +2150,79 @@ open class MuseActivity : AppCompatActivity() {
                 } catch (e) {}
               }
               window.__museDetectCallButton = detectCallButton;
+              // Deteksi permintaan persetujuan (v0.5): Muse bisa
+              // berhenti DI TENGAH pekerjaan menunggu user
+              // menyetujui/menolak — kejadian itu tidak pernah
+              // memicu notif "selesai menjawab", jadi user sering
+              // melewatkannya. Sinyal KUAT (salah satu cukup):
+              // (a) elemen terlihat dengan data-testid mengandung
+              // approv/permission/consent; (b) SATU kontainer yang
+              // memuat pasangan tombol setuju DAN tolak yang sama-
+              // sama terlihat — syarat pasangan ini yang menjaga
+              // tombol chat biasa tidak ikut terdeteksi. Dedupe
+              // lastApprovalPending: lapor hanya saat status
+              // berubah (cuplikan diambil saat pertama terdeteksi).
+              // CATATAN: pola UI persetujuan asli muse.ai belum
+              // pernah dilihat — ini tebakan konservatif, perlu
+              // dites user di perangkat.
+              var lastApprovalPending = false;
+              var APPROVE_RE = /(approve|allow|accept|setuju|setujui|izinkan|ya,?\s*lanjut|lanjutkan)/i;
+              var DENY_RE = /(deny|reject|decline|tolak|batalkan)/i;
+              var APPROVAL_TESTID_RE = /(approv|permission|consent)/i;
+              function findApprovalContainer(approveEl) {
+                var node = approveEl;
+                for (var depth = 0; depth < 6 && node && node !== document.body; depth++) {
+                  node = node.parentElement;
+                  if (!node || !node.querySelectorAll) break;
+                  var inner = node.querySelectorAll('button, [role="button"]');
+                  for (var i = 0; i < inner.length; i++) {
+                    if (inner[i] !== approveEl && visible(inner[i]) && DENY_RE.test(signals(inner[i]))) return node;
+                  }
+                }
+                return null;
+              }
+              function findApproval() {
+                try {
+                  var tagged = document.querySelectorAll('[data-testid]');
+                  for (var i = 0; i < tagged.length; i++) {
+                    var t = tagged[i];
+                    if (APPROVAL_TESTID_RE.test(attr(t, 'data-testid')) && visible(t)) {
+                      return { el: t, container: t };
+                    }
+                  }
+                } catch (e) {}
+                try {
+                  var btns = document.querySelectorAll('button, [role="button"]');
+                  for (var j = 0; j < btns.length; j++) {
+                    var b = btns[j];
+                    if (!visible(b) || !APPROVE_RE.test(signals(b))) continue;
+                    var box = findApprovalContainer(b);
+                    if (box) return { el: b, container: box };
+                  }
+                } catch (e) {}
+                return null;
+              }
+              function detectApproval() {
+                try {
+                  var found = findApproval();
+                  var pending = !!found;
+                  if (pending === lastApprovalPending) return;
+                  lastApprovalPending = pending;
+                  var snippet = '';
+                  if (found) {
+                    try {
+                      snippet = String((found.container && found.container.innerText) || '')
+                        .replace(/\s+/g, ' ').trim().slice(0, 140);
+                    } catch (e) {}
+                  }
+                  try {
+                    if (window.MuseAccountBridge && window.MuseAccountBridge.onApprovalDetected) {
+                      window.MuseAccountBridge.onApprovalDetected(pending, snippet);
+                    }
+                  } catch (e) {}
+                } catch (e) {}
+              }
+              window.__museDetectApproval = detectApproval;
               function reportCallResult(found) {
                 try {
                   if (window.MuseAccountBridge && window.MuseAccountBridge.onCallButtonResult) {
@@ -2160,6 +2274,7 @@ open class MuseActivity : AppCompatActivity() {
                   scan();
                   detectIdentity();
                   detectCallButton();
+                  detectApproval();
                 }).observe(document.body, { childList: true, subtree: true, characterData: true });
               } catch (e) {}
               // Sinkronisasi token senyap sekali per halaman (v0.28):
@@ -2172,9 +2287,9 @@ open class MuseActivity : AppCompatActivity() {
                   try { fetchQuotaDirect(false); } catch (e) {}
                 }, 1500);
               }
-              // Deteksi nama + tombol telepon sekali setelah
-              // halaman tenang.
-              setTimeout(function() { detectIdentity(); detectCallButton(); }, 2500);
+              // Deteksi nama + tombol telepon + persetujuan
+              // sekali setelah halaman tenang.
+              setTimeout(function() { detectIdentity(); detectCallButton(); detectApproval(); }, 2500);
             })();
         """
         private const val PREFS_SWITCH_POS = "switch_button_pos"

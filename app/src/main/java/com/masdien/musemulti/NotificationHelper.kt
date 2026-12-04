@@ -71,4 +71,68 @@ object NotificationHelper {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(1000 + slotIndex, notif)
     }
+
+    // ---- Notifikasi "Menunggu persetujuan" (v0.5) ----
+    // Channel terpisah dengan IMPORTANCE_HIGH: permintaan
+    // persetujuan bersifat menunggu keputusan user, jadi harus
+    // lebih menonjol daripada notif balasan selesai. ID notif
+    // 2000 + nomor slot (pisah dari reply-done 1000+), satu per
+    // akun; dibatalkan begitu UI persetujuannya hilang dari sesi.
+    private const val APPROVAL_CHANNEL_ID = "muse_approval"
+    private const val APPROVAL_CHANNEL_NAME = "Menunggu persetujuan"
+
+    fun ensureApprovalChannel(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (nm.getNotificationChannel(APPROVAL_CHANNEL_ID) != null) return
+        nm.createNotificationChannel(
+            NotificationChannel(
+                APPROVAL_CHANNEL_ID,
+                APPROVAL_CHANNEL_NAME,
+                NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
+                description = "Tampil saat Muse menunggu persetujuan di salah satu akun"
+            },
+        )
+    }
+
+    fun notifyApproval(
+        context: Context,
+        accountName: String,
+        slotIndex: Int,
+        snippet: String,
+        activityClass: Class<out MuseActivity>,
+    ) {
+        ensureApprovalChannel(context)
+        val intent = Intent(context, activityClass).apply {
+            addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+        }
+        // Request code 2000+ supaya PendingIntent-nya tidak
+        // bertabrakan dengan milik reply-done (yang memakai
+        // slotIndex polos untuk activity yang sama).
+        val pending = PendingIntent.getActivity(
+            context,
+            2000 + slotIndex,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val text = snippet.ifEmpty { "Muse menunggu persetujuanmu" }
+        val notif = Notification.Builder(context, APPROVAL_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("Menunggu persetujuan — $accountName")
+            .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .build()
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(2000 + slotIndex, notif)
+    }
+
+    /** Batalkan notif persetujuan satu akun (dipanggil saat UI
+     * persetujuannya sudah tidak tampil di sesi). */
+    fun cancelApproval(context: Context, slotIndex: Int) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancel(2000 + slotIndex)
+    }
 }

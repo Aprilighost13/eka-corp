@@ -12,6 +12,10 @@ import android.content.Context
  * - [CallStore]: ketersediaan tombol telepon Muse per akun
  *   (SharedPreferences "account_call", key = slotId), dideteksi
  *   dari halaman sesi oleh TOKEN_JS di MuseActivity.
+ * - [ApprovalStore]: status "Muse sedang menunggu persetujuan"
+ *   per akun (SharedPreferences "account_approval", key = slotId),
+ *   dideteksi dari halaman sesi oleh TOKEN_JS di MuseActivity
+ *   (v0.5).
  *
  * Semua akses lewat getSharedPreferences() tiap kali (bukan cache),
  * mengikuti pola DashboardStore — tiap akun jalan di proses
@@ -60,6 +64,33 @@ object CallStore {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (prefs.getBoolean(slotId, false) == available) return
         prefs.edit().putBoolean(slotId, available).apply()
+    }
+
+    /** Hapus flag (dipanggil saat akun dihapus). */
+    fun clear(context: Context, slotId: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .remove(slotId)
+            .apply()
+    }
+}
+
+object ApprovalStore {
+    private const val PREFS = "account_approval"
+
+    /** True bila sesi akun ini terdeteksi sedang menampilkan
+     * permintaan persetujuan dari Muse (v0.5). Default false. */
+    fun isPending(context: Context, slotId: String): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(slotId, false)
+
+    /** Tulis status persetujuan — HANYA saat berubah (pola sama
+     * seperti CallStore), supaya tidak menulis ke disk tiap
+     * halaman sesi berubah. */
+    fun setPending(context: Context, slotId: String, pending: Boolean) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(slotId, false) == pending) return
+        prefs.edit().putBoolean(slotId, pending).apply()
     }
 
     /** Hapus flag (dipanggil saat akun dihapus). */

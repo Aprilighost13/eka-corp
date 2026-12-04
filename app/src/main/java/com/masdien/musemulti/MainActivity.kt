@@ -1,6 +1,7 @@
 package com.masdien.musemulti
 
 import android.app.AlertDialog
+import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -12,6 +13,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.TextUtils
@@ -93,11 +95,7 @@ class MainActivity : AppCompatActivity() {
                 android.Manifest.permission.POST_NOTIFICATIONS,
             ) != PackageManager.PERMISSION_GRANTED
         ) {
-            ActivityCompat.requestPermissions(
-                this,
-                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
-                REQUEST_POST_NOTIFICATIONS,
-            )
+            requestNotificationPermission()
         }
         listLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -127,6 +125,95 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refresh()
+    }
+
+    // ---- Izin notifikasi (v0.5) ----
+    // Status "beres": Android 13+ wajib POST_NOTIFICATIONS granted
+    // DAN notifikasi level aplikasi hidup; Android < 13 cukup yang
+    // kedua (belum ada izin runtime untuk notifikasi).
+
+    private fun notificationsReady(): Boolean {
+        val nm = getSystemService(NotificationManager::class.java)
+        if (!nm.areNotificationsEnabled()) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                this,
+                android.Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        return true
+    }
+
+    /** Minta izin notifikasi + catat bahwa dialog sudah pernah
+     * ditampilkan (flag ini yang membedakan "belum pernah diminta"
+     * dari "ditolak permanen" saat baris status diketuk). */
+    private fun requestNotificationPermission() {
+        getSharedPreferences(PREFS_NOTIF, MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_NOTIF_ASKED, true)
+            .apply()
+        ActivityCompat.requestPermissions(
+            this,
+            arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+            REQUEST_POST_NOTIFICATIONS,
+        )
+    }
+
+    /** Ketukan baris status saat notifikasi belum beres:
+     * - izin runtime belum granted dan dialog masih bisa tampil
+     *   (belum pernah diminta, atau ditolak tapi belum permanen)
+     *   -> tampilkan dialog izin lagi;
+     * - izin sudah ditolak permanen, atau izin granted tapi
+     *   notifikasi dimatikan di level aplikasi -> satu-satunya
+     *   jalan adalah Pengaturan notifikasi aplikasi. */
+    private fun onNotificationStatusTapped() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                android.Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                val askedBefore = getSharedPreferences(PREFS_NOTIF, MODE_PRIVATE)
+                    .getBoolean(KEY_NOTIF_ASKED, false)
+                val rationale = ActivityCompat.shouldShowRequestPermissionRationale(
+                    this,
+                    android.Manifest.permission.POST_NOTIFICATIONS,
+                )
+                if (!askedBefore || rationale) {
+                    requestNotificationPermission()
+                    return
+                }
+            }
+        }
+        openNotificationSettings()
+    }
+
+    private fun openNotificationSettings() {
+        try {
+            startActivity(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                },
+            )
+        } catch (_: Exception) {
+            // Cadangan: halaman detail aplikasi.
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:$packageName"),
+                    ),
+                )
+            } catch (_: Exception) {
+                Toast.makeText(
+                    this,
+                    "Buka Pengaturan HP > Aplikasi > Eka Corp > Notifikasi",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -179,6 +266,41 @@ class MainActivity : AppCompatActivity() {
         header.addView(logo)
         header.addView(titles)
         listLayout.addView(header)
+
+        // Baris status izin notifikasi (v0.5): izin memang diminta
+        // sekali di onCreate, tapi bila user menolak saat itu,
+        // Android tidak menampilkan dialog lagi dan SEMUA notif
+        // (balasan selesai + menunggu persetujuan) mati diam-diam.
+        // Baris ini membuat statusnya terlihat dan bisa diketuk
+        // untuk memperbaiki. Digambar ulang tiap refresh() — dan
+        // refresh() dipanggil di onResume — jadi status langsung
+        // berubah setelah user kembali dari Pengaturan.
+        val notifReady = notificationsReady()
+        val notifStatus = TextView(this).apply {
+            text = if (notifReady) {
+                "🔔 Notifikasi: Aktif"
+            } else {
+                "🔔 Notifikasi: Belum diizinkan — ketuk untuk mengaktifkan"
+            }
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(
+                ContextCompat.getColor(
+                    context,
+                    if (notifReady) R.color.accent else R.color.accent_orange,
+                ),
+            )
+            background = ContextCompat.getDrawable(context, R.drawable.bg_action_secondary)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            if (!notifReady) {
+                setOnClickListener { onNotificationStatusTapped() }
+            }
+        }
+        val notifStatusParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(14) }
+        listLayout.addView(notifStatus, notifStatusParams)
 
         val accounts = AccountStore.load(this)
 
@@ -428,6 +550,22 @@ class MainActivity : AppCompatActivity() {
             }
             topRow.addView(avatar)
             topRow.addView(nameView)
+            // Indikator persetujuan (v0.5): jam pasir kecil di
+            // baris nama bila sesi akun ini terdeteksi sedang
+            // menunggu persetujuan user (flag dari ApprovalStore,
+            // ditulis deteksi di MuseActivity) — supaya kelihatan
+            // dari daftar tanpa membuka Detail.
+            val approvalPending = ApprovalStore.isPending(this, slotId)
+            if (approvalPending) {
+                val approvalMark = TextView(this).apply {
+                    text = "⏳"
+                    textSize = 13f
+                    gravity = Gravity.CENTER
+                    contentDescription = "$name menunggu persetujuan"
+                    setPadding(0, 0, dp(2), 0)
+                }
+                topRow.addView(approvalMark)
+            }
             // Tombol Detail (v0.3): expand/collapse wadah detail
             // kartu ini di tempat, tanpa menggambar ulang daftar.
             // Klik di kartu di luar tombol ini tetap masuk sesi
@@ -499,6 +637,17 @@ class MainActivity : AppCompatActivity() {
                     makePill(
                         "AKTIF",
                         ContextCompat.getColor(this, R.color.accent),
+                    ),
+                )
+            }
+            // Pill persetujuan (v0.5, di dalam detail): label
+            // eksplisit pendamping indikator jam pasir di baris
+            // nama kartu ringkas.
+            if (approvalPending) {
+                statusRow.addView(
+                    makePill(
+                        "⏳ Menunggu persetujuan",
+                        ContextCompat.getColor(this, R.color.accent_orange),
                     ),
                 )
             }
@@ -1140,6 +1289,7 @@ class MainActivity : AppCompatActivity() {
                 DashboardStore.clearSlot(this, slotId)
                 AccountRoleStore.clear(this, slotId)
                 CallStore.clear(this, slotId)
+                ApprovalStore.clear(this, slotId)
                 deleteAccountPhoto(slotId)
                 refresh()
                 Toast.makeText(this, "Akun $name dihapus", Toast.LENGTH_SHORT).show()
@@ -1163,5 +1313,10 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val REQUEST_POST_NOTIFICATIONS = 3001
+
+        /** Penanda dialog izin notifikasi sudah pernah ditampilkan
+         * (v0.5) — lihat requestNotificationPermission(). */
+        private const val PREFS_NOTIF = "notif_perm"
+        private const val KEY_NOTIF_ASKED = "asked"
     }
 }
