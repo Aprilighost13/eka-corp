@@ -18,6 +18,13 @@
          pendamping standar perekaman audio. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Kamera (v0.4): panggilan video Muse lewat getUserMedia di
+         WebView. uses-feature required=false — HP tanpa kamera tetap
+         bisa memasang aplikasi; panggilan suara tidak butuh ini. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
 
     <application
         android:name=".MuseApplication"
