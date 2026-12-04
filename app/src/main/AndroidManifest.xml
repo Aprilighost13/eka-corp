@@ -12,6 +12,12 @@
          butuh izin runtime — diminta saat aplikasi pertama dibuka;
          kalau ditolak, aplikasi tetap jalan, cuma tidak ada notif. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Mikrofon (v0.3): input suara di chat muse.ai berjalan lewat
+         getUserMedia di WebView. Tanpa izin ini WebView menolak
+         mikrofon seketika tanpa dialog izin. MODIFY_AUDIO_SETTINGS
+         pendamping standar perekaman audio. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
     <application
         android:name=".MuseApplication"
