@@ -50,6 +50,12 @@ class MainActivity : AppCompatActivity() {
     /** Slot yang sedang menunggu hasil pemilih foto (Eka Corp). */
     private var pendingPhotoSlotId: String? = null
 
+    /** Slot kartu yang sedang diperluas tombol "Detail" (v0.3).
+     * Hanya disimpan di memori — refresh() menggambar ulang kartu
+     * dari set ini, jadi kartu yang terbuka tetap terbuka setelah
+     * daftar digambar ulang (mis. habis bisukan / ganti warna). */
+    private val expandedSlots = mutableSetOf<String>()
+
     /**
      * Pemilih foto per akun (Eka Corp): hasil Uri disalin ke internal
      * storage lewat saveAccountPhoto(), jadi tidak tergantung izin
@@ -296,8 +302,12 @@ class MainActivity : AppCompatActivity() {
             listLayout.addView(empty)
         }
 
-        // Kartu akun (dashboard v0.23): warna + nama + badge status
-        // + mini-stat + bar token + aksi cepat + Cek token.
+        // Kartu akun (dashboard v0.23; ramping v0.3): bawaan cuma
+        // avatar + nama + bar token supaya daftar panjang tetap
+        // pendek. Semua info & tombol kartu besar lama (status,
+        // identitas terdeteksi, mini-stat, detail token, aksi
+        // cepat, Cek token) pindah ke wadah "detail" yang tampil
+        // saat tombol Detail diketuk.
         // TANPA cuplikan balasan terakhir
         // (dihapus atas permintaan user 2 Des 21:04).
         val avatarColors = listOf(
@@ -330,7 +340,7 @@ class MainActivity : AppCompatActivity() {
                 background = ContextCompat.getDrawable(context, R.drawable.bg_account_card)
                 isClickable = true
                 isFocusable = true
-                setPadding(dp(16), dp(14), dp(16), dp(14))
+                setPadding(dp(16), dp(12), dp(16), dp(12))
                 setOnClickListener { openAccount(slot.activity) }
                 // Long-press: menu akun (ubah nama / ubah warna /
                 // hapus akun).
@@ -340,7 +350,18 @@ class MainActivity : AppCompatActivity() {
                 card.foreground = ContextCompat.getDrawable(this, rippleOut.resourceId)
             }
 
-            // Baris 1: avatar warna + nama + badge status + AKTIF.
+            // Wadah detail (v0.3): diisi bertahap di bawah (baris
+            // status, identitas terdeteksi, mini-stat, teks detail
+            // token, baris aksi, tombol Cek token), lalu ditempel ke
+            // kartu PALING AKHIR — di bawah bar token yang selalu
+            // tampil. Tersembunyi sampai tombol Detail diketuk.
+            val expanded = slotId in expandedSlots
+            val detail = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = if (expanded) View.VISIBLE else View.GONE
+            }
+
+            // Baris 1: avatar warna + nama + tombol Detail.
             val topRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -368,24 +389,60 @@ class MainActivity : AppCompatActivity() {
                 )
                 setPadding(dp(16), 0, dp(4), 0)
             }
-            val statusPill = makePill(
-                if (stats.loggedIn) "Online" else "Perlu login",
-                ContextCompat.getColor(
-                    this,
-                    if (stats.loggedIn) R.color.badge_online else R.color.badge_offline,
-                ),
-            )
             topRow.addView(avatar)
             topRow.addView(nameView)
-            topRow.addView(statusPill)
+            // Tombol Detail (v0.3): expand/collapse wadah detail
+            // kartu ini di tempat, tanpa menggambar ulang daftar.
+            // Klik di kartu di luar tombol ini tetap masuk sesi
+            // (listener kartu), dan tombol ini menelan kliknya
+            // sendiri jadi tidak ikut membuka sesi.
+            val detailButton = TextView(this).apply {
+                text = if (expanded) "Tutup" else "Detail"
+                textSize = 12f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                background = ContextCompat.getDrawable(context, R.drawable.bg_action_secondary)
+                gravity = Gravity.CENTER
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                setOnClickListener {
+                    val wasExpanded = slotId in expandedSlots
+                    if (wasExpanded) expandedSlots.remove(slotId) else expandedSlots.add(slotId)
+                    detail.visibility = if (wasExpanded) View.GONE else View.VISIBLE
+                    text = if (wasExpanded) "Detail" else "Tutup"
+                }
+            }
+            topRow.addView(detailButton)
+            card.addView(topRow)
+
+            // Baris status (di dalam detail, v0.3): pill Online /
+            // Perlu login + pill AKTIF + tombol hapus × — dulu
+            // tampil permanen di baris atas kartu besar.
+            val statusRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(10), 0, 0)
+            }
+            statusRow.addView(
+                makePill(
+                    if (stats.loggedIn) "Online" else "Perlu login",
+                    ContextCompat.getColor(
+                        this,
+                        if (stats.loggedIn) R.color.badge_online else R.color.badge_offline,
+                    ),
+                ),
+            )
             if (slotId == activeSlotId) {
-                topRow.addView(
+                statusRow.addView(
                     makePill(
                         "AKTIF",
                         ContextCompat.getColor(this, R.color.accent),
                     ),
                 )
             }
+            statusRow.addView(
+                View(this),
+                LinearLayout.LayoutParams(0, 1, 1f),
+            )
             val deleteView = TextView(this).apply {
                 text = "×"
                 textSize = 22f
@@ -394,17 +451,18 @@ class MainActivity : AppCompatActivity() {
                 setPadding(dp(12), dp(8), 0, dp(8))
                 setOnClickListener { showDeleteDialog(slotId, name) }
             }
-            topRow.addView(deleteView)
-            card.addView(topRow)
+            statusRow.addView(deleteView)
+            detail.addView(statusRow)
 
-            // Subtitle nama terdeteksi + pill status sesi (v0.28):
-            // nama akun dari judul tab "Chat — <nama>" — HANYA
-            // subtitle, nama manual di atas tetap label utama (kalau
-            // sama persis, tidak ditampilkan dua kali). Status sesi
-            // dari /api/session (VM state + kedaluwarsa) sebagai info
-            // TAMBAHAN; badge Online/Perlu login yang sudah ada
-            // tidak diubah. Kalau belum terdeteksi apa-apa, kartu
-            // tampil seperti sebelumnya.
+            // Subtitle nama terdeteksi + pill status sesi (v0.28;
+            // pindah ke dalam detail v0.3): identitas akun dari
+            // judul tab "Chat — <nama>" — nama manual di atas tetap
+            // label utama (kalau sama persis, tidak ditampilkan dua
+            // kali). Status sesi dari /api/session (VM state +
+            // kedaluwarsa) sebagai info TAMBAHAN; badge Online/
+            // Perlu login yang sudah ada tidak diubah. Kalau belum
+            // terdeteksi apa-apa, bagian ini kosong seperti
+            // sebelumnya.
             val acct = DashboardStore.getAccountInfo(this, slotId)
             val detected = acct.detectedName
             if (detected.isNotEmpty() && !detected.equals(name, ignoreCase = true)) {
@@ -416,7 +474,7 @@ class MainActivity : AppCompatActivity() {
                     ellipsize = TextUtils.TruncateAt.END
                     setPadding(dp(64), dp(2), 0, 0)
                 }
-                card.addView(detectedView)
+                detail.addView(detectedView)
             }
             if (acct.sessionExpired) {
                 val expiredRow = LinearLayout(this).apply {
@@ -429,7 +487,7 @@ class MainActivity : AppCompatActivity() {
                         ContextCompat.getColor(this, R.color.badge_offline),
                     ),
                 )
-                card.addView(expiredRow)
+                detail.addView(expiredRow)
             } else if (acct.vmState.isNotEmpty()) {
                 val vmRow = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -448,11 +506,12 @@ class MainActivity : AppCompatActivity() {
                         ContextCompat.getColor(this, R.color.text_secondary),
                     ),
                 )
-                card.addView(vmRow)
+                detail.addView(vmRow)
             }
 
-            // Baris 2 (v0.23): 3 mini-stat — nilai tebal + label kecil,
-            // menggantikan 1 baris teks panjang yang susah dibaca.
+            // Mini-stat (v0.23; di dalam detail v0.3): 3 kolom —
+            // nilai tebal + label kecil, menggantikan 1 baris teks
+            // panjang yang susah dibaca.
             val miniStats = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, dp(12), 0, dp(2))
@@ -503,19 +562,22 @@ class MainActivity : AppCompatActivity() {
                     ),
                 )
             }
-            card.addView(miniStats)
+            detail.addView(miniStats)
 
-            // Baris token (v0.23): persen sisa + bar warna + teks reset.
-            // Kalau belum pernah terbaca: "Token: belum terbaca" —
-            // jangan tampilkan angka palsu. Nilai dibaca dari layar
-            // Usage akun itu (lihat TOKEN_JS di MuseActivity).
+            // Baris token (v0.23; selalu tampil v0.3): persen sisa +
+            // bar warna — ini bagian kartu ramping yang tetap
+            // kelihatan tanpa membuka Detail. Teks reset/tambahan
+            // pindah ke dalam detail. Kalau belum pernah terbaca:
+            // "Token: belum terbaca" — jangan tampilkan angka palsu.
+            // Nilai dibaca dari layar Usage akun itu (lihat
+            // TOKEN_JS di MuseActivity).
             val token = DashboardStore.getToken(this, slotId)
             if (token.remainingPct < 0) {
                 val tokenUnknown = TextView(this).apply {
-                    text = "Token: belum terbaca — ketuk Cek token di bawah"
+                    text = "Token: belum terbaca"
                     textSize = 12f
                     setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-                    setPadding(0, dp(6), 0, dp(8))
+                    setPadding(0, dp(8), 0, dp(2))
                 }
                 card.addView(tokenUnknown)
             } else {
@@ -578,11 +640,11 @@ class MainActivity : AppCompatActivity() {
                         ellipsize = TextUtils.TruncateAt.END
                         setPadding(0, dp(2), 0, dp(8))
                     }
-                    card.addView(tokenDetailView)
+                    detail.addView(tokenDetailView)
                 }
             }
 
-            // Baris 3: aksi cepat.
+            // Baris aksi cepat (di dalam detail, v0.3).
             val actionsRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, dp(4), 0, 0)
@@ -621,7 +683,7 @@ class MainActivity : AppCompatActivity() {
             }
             actionsRow.addView(openButton)
             actionsRow.addView(muteButton)
-            card.addView(actionsRow)
+            detail.addView(actionsRow)
 
             // Baris 4 (v0.23, diperbaiki v0.24, v0.25): "Cek token" —
             // buka sesi akun ini lalu pandu klik Settings → General/
@@ -641,7 +703,12 @@ class MainActivity : AppCompatActivity() {
                 ).apply { topMargin = dp(8) }
                 setOnClickListener { openAccount(slot.activity, usage = true) }
             }
-            card.addView(tokenButton)
+            detail.addView(tokenButton)
+
+            // Wadah detail ditempel terakhir: tampil di bawah bar
+            // token yang selalu kelihatan (atau menggantung GONE
+            // sama sekali saat kartu tertutup).
+            card.addView(detail)
 
             val cardParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
