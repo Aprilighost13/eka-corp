@@ -147,7 +147,7 @@ class MainActivity : AppCompatActivity() {
         val title = TextView(this).apply {
             text = "Eka Corp"
             textSize = 24f
-            setTypeface(null, Typeface.BOLD)
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(ContextCompat.getColor(context, R.color.text_primary))
         }
         val subtitle = TextView(this).apply {
@@ -655,7 +655,7 @@ class MainActivity : AppCompatActivity() {
             text = "＋ Tambah akun Muse"
             isAllCaps = false
             textSize = 16f
-            setTypeface(null, Typeface.BOLD)
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(Color.WHITE)
             background = ContextCompat.getDrawable(context, R.drawable.bg_add_button)
             setPadding(0, dp(16), 0, dp(16))
