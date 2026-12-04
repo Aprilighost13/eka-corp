@@ -7,11 +7,17 @@ import android.content.res.ColorStateList
 import android.net.Uri
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.text.SpannableString
+import android.text.Spanned
 import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
+import android.view.ViewOutlineProvider
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -137,13 +143,20 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val logo = TextView(this).apply {
-            text = "M"
-            textSize = 26f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            background = ContextCompat.getDrawable(context, R.drawable.bg_logo)
+        // Logo header (v0.4): gambar ikon Eka Corp (bukan lagi
+        // huruf "M"), dipotong dengan sudut tegas 6dp senada
+        // tema RPG — clipToOutline + outline provider manual,
+        // tanpa dependensi CardView.
+        val logo = ImageView(this).apply {
+            setImageResource(R.drawable.logo_ekacorp)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            contentDescription = "Eka Corp"
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(6).toFloat())
+                }
+            }
             layoutParams = LinearLayout.LayoutParams(dp(56), dp(56))
         }
         val titles = LinearLayout(this).apply {
@@ -157,7 +170,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(ContextCompat.getColor(context, R.color.text_primary))
         }
         val subtitle = TextView(this).apply {
-            text = "Multi-Account · v${BuildConfig.VERSION_NAME}"
+            text = "Grup Kantor · v${BuildConfig.VERSION_NAME}"
             textSize = 13f
             setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
         }
@@ -375,8 +388,32 @@ class MainActivity : AppCompatActivity() {
             val avatarColor = ContextCompat.getColor(this, avatarColorRes)
             // Eka Corp: foto akun bila ada, fallback avatar huruf.
             val avatar = makeAccountAvatar(slotId, name, avatarColor)
+            // Jabatan/divisi manual user (v0.4): tampil setelah
+            // nama sebagai "Nama · Jabatan" — bagian jabatan warna
+            // sekunder dan sedikit lebih kecil, satu TextView.
+            val role = AccountRoleStore.get(this, slotId)
             val nameView = TextView(this).apply {
-                text = name
+                text = if (role.isEmpty()) {
+                    name
+                } else {
+                    SpannableString("$name · $role").apply {
+                        val roleStart = name.length + 3
+                        setSpan(
+                            ForegroundColorSpan(
+                                ContextCompat.getColor(context, R.color.text_secondary),
+                            ),
+                            roleStart,
+                            length,
+                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                        )
+                        setSpan(
+                            RelativeSizeSpan(0.82f),
+                            roleStart,
+                            length,
+                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                        )
+                    }
+                }
                 textSize = 17f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(ContextCompat.getColor(context, R.color.text_primary))
@@ -396,6 +433,32 @@ class MainActivity : AppCompatActivity() {
             // Klik di kartu di luar tombol ini tetap masuk sesi
             // (listener kartu), dan tombol ini menelan kliknya
             // sendiri jadi tidak ikut membuka sesi.
+            // Tombol telepon (v0.4): HANYA tampil bila sesi akun
+            // ini terdeteksi punya tombol panggilan Muse (flag
+            // dari CallStore, ditulis deteksi di MuseActivity).
+            // Kliknya membuka sesi dengan penanda telepon — sesi
+            // otomatis menekan tombol panggilan Muse di dalamnya.
+            // Klik tombol ini ditelan sendiri, tidak ikut membuka
+            // sesi biasa seperti klik badan kartu.
+            if (CallStore.isAvailable(this, slotId)) {
+                val callButton = TextView(this).apply {
+                    text = "📞"
+                    textSize = 13f
+                    gravity = Gravity.CENTER
+                    contentDescription = "Telepon $name"
+                    background = ContextCompat.getDrawable(
+                        context,
+                        R.drawable.bg_action_secondary,
+                    )
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply { marginEnd = dp(8) }
+                    setOnClickListener { openAccount(slot.activity, call = true) }
+                }
+                topRow.addView(callButton)
+            }
             val detailButton = TextView(this).apply {
                 text = if (expanded) "Tutup" else "Detail"
                 textSize = 12f
@@ -453,6 +516,21 @@ class MainActivity : AppCompatActivity() {
             }
             statusRow.addView(deleteView)
             detail.addView(statusRow)
+
+            // Baris jabatan/divisi (v0.4, di dalam detail): info
+            // yang sama seperti sesudah nama di kartu ringkas, di
+            // sini ditulis dengan label eksplisit.
+            if (role.isNotEmpty()) {
+                val roleView = TextView(this).apply {
+                    text = "Jabatan / divisi: $role"
+                    textSize = 12f
+                    setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(dp(64), dp(6), 0, 0)
+                }
+                detail.addView(roleView)
+            }
 
             // Subtitle nama terdeteksi + pill status sesi (v0.28;
             // pindah ke dalam detail v0.3): identitas akun dari
@@ -942,19 +1020,46 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Long-press kartu akun: ubah nama / pilih foto / ubah warna / hapus akun. */
+    /** Long-press kartu akun: ubah nama / atur jabatan / pilih foto / ubah warna / hapus akun. */
     private fun showAccountMenu(slotId: String, name: String) {
-        val items = arrayOf("Ubah nama", "Pilih / ganti foto", "Ubah warna", "Hapus akun")
+        val items = arrayOf(
+            "Ubah nama",
+            "Atur jabatan / divisi",
+            "Pilih / ganti foto",
+            "Ubah warna",
+            "Hapus akun",
+        )
         AlertDialog.Builder(this)
             .setTitle(name)
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> showRenameDialog(slotId, name)
-                    1 -> pickAccountPhoto(slotId)
-                    2 -> showColorDialog(slotId, name)
-                    3 -> showDeleteDialog(slotId, name)
+                    1 -> showRoleDialog(slotId, name)
+                    2 -> pickAccountPhoto(slotId)
+                    3 -> showColorDialog(slotId, name)
+                    4 -> showDeleteDialog(slotId, name)
                 }
             }
+            .show()
+    }
+
+    /** Atur jabatan/divisi satu akun (v0.4): disimpan terpisah di
+     * AccountRoleStore; mengosongkan isian = menghapus jabatan. */
+    private fun showRoleDialog(slotId: String, name: String) {
+        val input = EditText(this).apply {
+            hint = "Mis. Direktur, Tim Berita"
+            setText(AccountRoleStore.get(this@MainActivity, slotId))
+            selectAll()
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Jabatan / divisi $name")
+            .setMessage("Tampil setelah nama akun di kartu. Kosongkan untuk menghapusnya.")
+            .setView(input)
+            .setPositiveButton("Simpan") { _, _ ->
+                AccountRoleStore.set(this, slotId, input.text.toString())
+                refresh()
+            }
+            .setNegativeButton("Batal", null)
             .show()
     }
 
@@ -1033,6 +1138,8 @@ class MainActivity : AppCompatActivity() {
                 AccountStore.removeAccount(this, slotId)
                 AccountStore.deleteAccountData(this, slotId)
                 DashboardStore.clearSlot(this, slotId)
+                AccountRoleStore.clear(this, slotId)
+                CallStore.clear(this, slotId)
                 deleteAccountPhoto(slotId)
                 refresh()
                 Toast.makeText(this, "Akun $name dihapus", Toast.LENGTH_SHORT).show()
@@ -1044,10 +1151,12 @@ class MainActivity : AppCompatActivity() {
     private fun openAccount(
         activity: Class<out MuseActivity>,
         usage: Boolean = false,
+        call: Boolean = false,
     ) {
         val intent = Intent(this, activity).apply {
             addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
             if (usage) putExtra(MuseActivity.EXTRA_USAGE, true)
+            if (call) putExtra(MuseActivity.EXTRA_CALL, true)
         }
         startActivity(intent)
     }

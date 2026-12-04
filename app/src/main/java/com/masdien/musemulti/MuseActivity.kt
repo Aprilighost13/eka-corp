@@ -89,11 +89,25 @@ open class MuseActivity : AppCompatActivity() {
     /** Callback file chooser yang menunggu hasil pemilih file. */
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
 
-    /** Permintaan izin WebView (mikrofon, v0.3) yang ditahan sambil
-     * menunggu hasil dialog izin runtime RECORD_AUDIO. WebView
-     * mengharuskan request ini dijawab (grant/deny) — menggantung
-     * tanpa jawaban membuat getUserMedia halaman menggantung juga. */
+    /** Permintaan izin WebView (mikrofon v0.3; + kamera v0.4) yang
+     * ditahan sambil menunggu hasil dialog izin runtime Android.
+     * WebView mengharuskan request ini dijawab (grant/deny) —
+     * menggantung tanpa jawaban membuat getUserMedia halaman
+     * menggantung juga. */
     private var pendingPermissionRequest: PermissionRequest? = null
+
+    /** True saat "Telepon" diminta dari dashboard tapi TOKEN_JS
+     * belum terpasang (halaman belum selesai dimuat) — diproses di
+     * onPageFinished (v0.4), pola yang sama seperti tokenCheckPending. */
+    private var callStartPending = false
+    /** Penanda telepon SUDAH ditangani instance ini (v0.4): satu
+     * kali pakai per intent — recreate oleh sistem (rotasi, dsb.)
+     * tidak boleh menekan tombol panggilan lagi. Disimpan juga di
+     * savedInstanceState. */
+    private var callStartHandled = false
+    /** Hitungan retry pemanggil __museStartCall (v0.4), pola sama
+     * seperti tokenCheckRetryCount. */
+    private var callStartRetryCount = 0
 
     /** True saat sesi ini sedang tampil di depan (dipakai NotifyBridge:
      * kalau user sedang melihat sesi ini, tidak perlu notif). */
@@ -125,6 +139,10 @@ open class MuseActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Pulihkan penanda telepon (v0.4): recreate oleh sistem
+        // tidak mengulang penekanan tombol panggilan.
+        callStartHandled =
+            savedInstanceState?.getBoolean(STATE_CALL_HANDLED, false) ?: false
 
         webView = WebView(this).apply {
             settings.javaScriptEnabled = true // muse.ai butuh JS
@@ -171,6 +189,14 @@ open class MuseActivity : AppCompatActivity() {
                         tokenCheckPending = false
                         startTokenCheck()
                     }
+                    // "Telepon" dari dashboard (v0.4): halaman baru
+                    // selesai dimuat dan TOKEN_JS baru saja dipasang
+                    // di atas — mulai pencarian tombol panggilan.
+                    if (callStartPending) {
+                        callStartPending = false
+                        callStartHandled = true
+                        startCallSearch()
+                    }
                 }
             }
             webChromeClient = object : WebChromeClient() {
@@ -201,29 +227,54 @@ open class MuseActivity : AppCompatActivity() {
                     }
                 }
 
-                // Izin mikrofon untuk input suara (v0.3): tanpa
-                // override ini WebView menolak getUserMedia SEKETIKA
-                // (perilaku default = deny semua) — halaman cuma
-                // melihat "mikrofon tidak diizinkan" dan dialog izin
-                // Android tidak pernah muncul. Alur di sini: izin
-                // RECORD_AUDIO sudah ada → grant resource audio
-                // saja; belum ada → tahan request-nya, minta izin
-                // runtime, jawab di onRequestPermissionsResult.
-                // Resource video TIDAK pernah di-grant — aplikasi
-                // memang tidak meminta izin CAMERA.
+                // Izin mikrofon/kamera untuk getUserMedia (v0.3
+                // audio; v0.4 + video): tanpa override ini WebView
+                // menolak getUserMedia SEKETIKA (perilaku default =
+                // deny semua) — halaman cuma melihat "tidak
+                // diizinkan" dan dialog izin Android tidak pernah
+                // muncul. Alur: kumpulkan izin Android yang
+                // dibutuhkan resource yang diminta (audio →
+                // RECORD_AUDIO, video → CAMERA). Semua sudah ada →
+                // grant resource-nya langsung. Ada yang kurang →
+                // tahan request-nya, minta izin yang kurang saja
+                // (satu dialog gabungan), jawab di
+                // onRequestPermissionsResult dengan subset yang
+                // akhirnya diizinkan.
                 override fun onPermissionRequest(request: PermissionRequest) {
-                    if (PermissionRequest.RESOURCE_AUDIO_CAPTURE !in request.resources) {
+                    val wantAudio =
+                        PermissionRequest.RESOURCE_AUDIO_CAPTURE in request.resources
+                    val wantVideo =
+                        PermissionRequest.RESOURCE_VIDEO_CAPTURE in request.resources
+                    if (!wantAudio && !wantVideo) {
                         request.deny()
                         return
                     }
-                    if (ContextCompat.checkSelfPermission(
-                            this@MuseActivity,
-                            android.Manifest.permission.RECORD_AUDIO,
-                        ) == PackageManager.PERMISSION_GRANTED
-                    ) {
-                        request.grant(
-                            arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE),
-                        )
+                    val missing = mutableListOf<String>()
+                    val grantable = mutableListOf<String>()
+                    if (wantAudio) {
+                        if (ContextCompat.checkSelfPermission(
+                                this@MuseActivity,
+                                android.Manifest.permission.RECORD_AUDIO,
+                            ) == PackageManager.PERMISSION_GRANTED
+                        ) {
+                            grantable += PermissionRequest.RESOURCE_AUDIO_CAPTURE
+                        } else {
+                            missing += android.Manifest.permission.RECORD_AUDIO
+                        }
+                    }
+                    if (wantVideo) {
+                        if (ContextCompat.checkSelfPermission(
+                                this@MuseActivity,
+                                android.Manifest.permission.CAMERA,
+                            ) == PackageManager.PERMISSION_GRANTED
+                        ) {
+                            grantable += PermissionRequest.RESOURCE_VIDEO_CAPTURE
+                        } else {
+                            missing += android.Manifest.permission.CAMERA
+                        }
+                    }
+                    if (missing.isEmpty()) {
+                        request.grant(grantable.toTypedArray())
                     } else {
                         // Request lama yang belum terjawab ditolak
                         // dulu supaya tidak ada dua yang menggantung.
@@ -231,8 +282,8 @@ open class MuseActivity : AppCompatActivity() {
                         pendingPermissionRequest = request
                         ActivityCompat.requestPermissions(
                             this@MuseActivity,
-                            arrayOf(android.Manifest.permission.RECORD_AUDIO),
-                            REQUEST_RECORD_AUDIO,
+                            missing.toTypedArray(),
+                            REQUEST_WEB_MEDIA,
                         )
                     }
                 }
@@ -267,6 +318,11 @@ open class MuseActivity : AppCompatActivity() {
             // lalu TOKEN_JS memandu klik Settings → General setelah
             // halaman dimuat (tokenCheckPending + onPageFinished).
             if (intent.getBooleanExtra(EXTRA_USAGE, false)) tokenCheckPending = true
+            // "Telepon" dari dashboard (v0.4): tandai sekarang,
+            // jalankan di onPageFinished setelah halaman termuat.
+            if (intent.getBooleanExtra(EXTRA_CALL, false) && !callStartHandled) {
+                callStartPending = true
+            }
             loadUrl("https://muse.ai")
         }
 
@@ -490,6 +546,42 @@ open class MuseActivity : AppCompatActivity() {
         }
     }
 
+    /** Mulai pencarian tombol panggilan Muse (v0.4, "Telepon"
+     * dari dashboard). Pencarian & penekanan tombolnya sendiri
+     * berjalan di TOKEN_JS (__museStartCall, polling ±10 detik);
+     * hasil akhir dilaporkan balik lewat AccountBridge
+     * .onCallButtonResult — tidak ketemu = toast di sana. Di sini
+     * cukup pastikan fungsinya ada, dengan retry + pasang ulang
+     * TOKEN_JS persis pola requestTokenCheck (v0.25). */
+    private fun startCallSearch() {
+        if (!::webView.isInitialized) return
+        callStartRetryCount = 0
+        requestStartCall()
+    }
+
+    private fun requestStartCall() {
+        if (!::webView.isInitialized) return
+        webView.evaluateJavascript(
+            "typeof window.__museStartCall === 'function' ? 'ok' : 'missing';",
+        ) { result ->
+            if (result?.contains("ok") == true) {
+                callStartRetryCount = 0
+                webView.evaluateJavascript("window.__museStartCall();", null)
+            } else if (callStartRetryCount < 5) {
+                callStartRetryCount++
+                tokenCheckHandler.postDelayed({ requestStartCall() }, 800)
+            } else {
+                // TOKEN_JS belum terpasang — pasang ulang lalu panggil.
+                callStartRetryCount = 0
+                webView.evaluateJavascript(TOKEN_JS, null)
+                webView.evaluateJavascript(
+                    "window.__museStartCall && window.__museStartCall();",
+                    null,
+                )
+            }
+        }
+    }
+
     /** Slot akun sesi ini (dari class activity-nya). */
     private fun mySlotId(): String? =
         AccountRegistry.slots.firstOrNull { it.activity == this::class.java }?.id
@@ -507,6 +599,21 @@ open class MuseActivity : AppCompatActivity() {
         if (intent.getBooleanExtra(EXTRA_USAGE, false)) {
             startTokenCheck()
         }
+        // "Telepon" dari dashboard saat sesi sudah jalan (v0.4):
+        // halaman sudah termuat, langsung cari tombol panggilan —
+        // sekali saja per intent (callStartHandled).
+        if (intent.getBooleanExtra(EXTRA_CALL, false) && !callStartHandled) {
+            callStartHandled = true
+            startCallSearch()
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // Penanda telepon ikut disimpan (v0.4): recreate oleh
+        // sistem memulihkannya lewat onCreate, jadi tombol
+        // panggilan tidak ditekan dua kali.
+        outState.putBoolean(STATE_CALL_HANDLED, callStartHandled)
     }
 
     override fun onPause() {
@@ -531,8 +638,9 @@ open class MuseActivity : AppCompatActivity() {
         if (::webView.isInitialized) {
             webView.destroy()
         }
-        // Request mikrofon yang masih tertahan tidak dijawab di
-        // sini — WebView-nya ikut hancur, jadi cukup lupakan saja.
+        // Request media (mikrofon/kamera) yang masih tertahan
+        // tidak dijawab di sini — WebView-nya ikut hancur, jadi
+        // cukup lupakan saja.
         pendingPermissionRequest = null
         super.onDestroy()
     }
@@ -543,23 +651,40 @@ open class MuseActivity : AppCompatActivity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQUEST_RECORD_AUDIO) {
+        if (requestCode == REQUEST_WEB_MEDIA) {
             // Jawab request getUserMedia yang ditahan di
-            // onPermissionRequest (v0.3): diizinkan → grant audio
-            // saja; ditolak → deny supaya halaman tahu mikrofon
-            // tidak bisa dipakai (dan kasih tahu user lewat toast).
+            // onPermissionRequest (v0.3 audio; v0.4 audio+video):
+            // grant SUBSET resource yang izin Android-nya sekarang
+            // terpenuhi (dicek ulang langsung, bukan dari urutan
+            // grantResults); kosong = semua ditolak → deny supaya
+            // halaman tahu media tidak bisa dipakai + toast.
             val req = pendingPermissionRequest
             pendingPermissionRequest = null
             if (req != null) {
-                if (grantResults.isNotEmpty() &&
-                    grantResults[0] == PackageManager.PERMISSION_GRANTED
+                val granted = mutableListOf<String>()
+                if (PermissionRequest.RESOURCE_AUDIO_CAPTURE in req.resources &&
+                    ContextCompat.checkSelfPermission(
+                        this,
+                        android.Manifest.permission.RECORD_AUDIO,
+                    ) == PackageManager.PERMISSION_GRANTED
                 ) {
-                    req.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                    granted += PermissionRequest.RESOURCE_AUDIO_CAPTURE
+                }
+                if (PermissionRequest.RESOURCE_VIDEO_CAPTURE in req.resources &&
+                    ContextCompat.checkSelfPermission(
+                        this,
+                        android.Manifest.permission.CAMERA,
+                    ) == PackageManager.PERMISSION_GRANTED
+                ) {
+                    granted += PermissionRequest.RESOURCE_VIDEO_CAPTURE
+                }
+                if (granted.isNotEmpty()) {
+                    req.grant(granted.toTypedArray())
                 } else {
                     req.deny()
                     Toast.makeText(
                         this,
-                        "Izin mikrofon ditolak — input suara tidak bisa dipakai",
+                        "Izin mikrofon/kamera ditolak — panggilan tidak bisa dipakai",
                         Toast.LENGTH_SHORT,
                     ).show()
                 }
@@ -902,6 +1027,37 @@ open class MuseActivity : AppCompatActivity() {
                 expired,
             )
         }
+
+        /** Ketersediaan tombol telepon Muse di sesi ini (v0.4,
+         * dari detectCallButton di TOKEN_JS). Disimpan di
+         * CallStore; dashboard hanya menampilkan tombol telepon
+         * di kartu akun yang flag-nya true. CallStore sendiri
+         * hanya menulis saat nilai berubah. */
+        @JavascriptInterface
+        fun onCallAvailabilityDetected(available: Boolean) {
+            val slotId =
+                AccountRegistry.slots.firstOrNull {
+                    it.activity == this@MuseActivity::class.java
+                }?.id ?: return
+            CallStore.setAvailable(this@MuseActivity, slotId, available)
+        }
+
+        /** Hasil pencarian tombol panggilan (v0.4, dari
+         * __museStartCall): ketemu = tombol sudah ditekan (atau
+         * panggilan memang sedang berjalan) dan tidak ada yang
+         * perlu ditampilkan; tidak ketemu setelah ±10 detik =
+         * beri tahu user lewat toast. */
+        @JavascriptInterface
+        fun onCallButtonResult(found: Boolean) {
+            if (found) return
+            runOnUiThread {
+                Toast.makeText(
+                    this@MuseActivity,
+                    "Tombol telepon tidak ditemukan di akun ini",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
     }
 
     /** Simpan byte ke folder Downloads publik. Android 10+ pakai
@@ -1001,11 +1157,20 @@ open class MuseActivity : AppCompatActivity() {
         private const val MENU_ADD = 1002
         private const val REQUEST_WRITE_STORAGE = 2001
         private const val FILE_CHOOSER_REQUEST = 2002
-        private const val REQUEST_RECORD_AUDIO = 2003
+        /** Kode request gabungan izin media WebView (v0.4;
+         * menggantikan REQUEST_RECORD_AUDIO v0.3): RECORD_AUDIO
+         * dan/atau CAMERA dalam satu dialog. */
+        private const val REQUEST_WEB_MEDIA = 2004
+        /** Key savedInstanceState penanda telepon (v0.4). */
+        private const val STATE_CALL_HANDLED = "state_call_handled"
         /** Intent extra dari dashboard: minta sesi akun ini membuka
          * panel Usage ("Cek token") — v0.24: via guided-click
          * Settings → General/Umum, bukan navigasi URL. */
         const val EXTRA_USAGE = "extra_usage"
+        /** Intent extra dari dashboard: minta sesi akun ini menekan
+         * tombol panggilan Muse begitu halaman termuat (v0.4,
+         * tombol "Telepon" di kartu akun). */
+        const val EXTRA_CALL = "extra_call"
         /** JALUR LAMA (v0.23, SUDAH TIDAK DIPAKAI): layar Usage
          * diduga ada di URL "https://muse.ai/settings/usage".
          * Koreksi user 3 Des: meter token sebenarnya ada di dalam
@@ -1890,6 +2055,101 @@ open class MuseActivity : AppCompatActivity() {
                 } catch (e) {}
               }
               window.__museDetectIdentity = detectIdentity;
+              // Deteksi tombol telepon Muse (v0.4): tombol
+              // panggilan ada di area header halaman (ikon telepon
+              // di kanan atas, di samping ikon kado — lihat
+              // screenshot user). Strategi berurutan: cari dulu di
+              // elemen header/nav/banner, fallback seluruh dokumen;
+              // kandidat button/[role=button]/a yang aria-label,
+              // title, data-testid, teks, id, atau class-nya (via
+              // signals()) cocok pola panggilan. Tombol tutup
+              // panggilan (hang up) yang sedang tampil juga berarti
+              // TERSEDIA — panggilan sedang berjalan. Hasil
+              // dilaporkan lewat onCallAvailabilityDetected dengan
+              // dedupe lastCallAvailable (null = belum pernah lapor,
+              // jadi laporan pertama selalu terkirim).
+              var lastCallAvailable = null;
+              function findCallIn(root) {
+                if (!root || !root.querySelectorAll) return null;
+                var startRe = /(voice[\s-]*call|video[\s-]*call|start[\s-]*call|\bcall\b|telepon|panggilan)/i;
+                var hangRe = /(hang\s*up|end\s*call|akhiri\s*panggilan|tutup\s*panggilan)/i;
+                var startEl = null;
+                try {
+                  var els = root.querySelectorAll('button, [role="button"], a');
+                  for (var i = 0; i < els.length; i++) {
+                    var el = els[i];
+                    if (!visible(el)) continue;
+                    var sig = signals(el);
+                    if (hangRe.test(sig)) return { el: el, active: true };
+                    if (!startEl && startRe.test(sig)) startEl = el;
+                  }
+                } catch (e) {}
+                return startEl ? { el: startEl, active: false } : null;
+              }
+              function findCallButton() {
+                try {
+                  var scopes = document.querySelectorAll('header, nav, [role="banner"]');
+                  for (var i = 0; i < scopes.length; i++) {
+                    var inScope = findCallIn(scopes[i]);
+                    if (inScope) return inScope;
+                  }
+                } catch (e) {}
+                return findCallIn(document);
+              }
+              function detectCallButton() {
+                try {
+                  var avail = !!findCallButton();
+                  if (lastCallAvailable === avail) return;
+                  lastCallAvailable = avail;
+                  try {
+                    if (window.MuseAccountBridge && window.MuseAccountBridge.onCallAvailabilityDetected) {
+                      window.MuseAccountBridge.onCallAvailabilityDetected(avail);
+                    }
+                  } catch (e) {}
+                } catch (e) {}
+              }
+              window.__museDetectCallButton = detectCallButton;
+              function reportCallResult(found) {
+                try {
+                  if (window.MuseAccountBridge && window.MuseAccountBridge.onCallButtonResult) {
+                    window.MuseAccountBridge.onCallButtonResult(!!found);
+                  }
+                } catch (e) {}
+              }
+              // Pencarian aktif tombol panggilan (v0.4): dipanggil
+              // aplikasi saat sesi dibuka dari tombol "Telepon" di
+              // dashboard. Polling 500 ms sampai ±10 detik; ketemu
+              // -> tekan tombolnya (kecuali panggilan sudah berjalan
+              // — tombol hang up tampil — itu juga sukses, tanpa
+              // klik); hasil akhir selalu dilaporkan lewat
+              // onCallButtonResult supaya aplikasi bisa toast kalau
+              // tidak ketemu.
+              window.__museStartCall = function() {
+                if (window.__museCallSearchActive) return;
+                window.__museCallSearchActive = true;
+                var deadline = Date.now() + 10000;
+                var timer = setInterval(function() {
+                  var done = false;
+                  try {
+                    var found = findCallButton();
+                    if (found && found.active) {
+                      done = true;
+                      reportCallResult(true);
+                    } else if (found && press(found.el, false)) {
+                      done = true;
+                      reportCallResult(true);
+                    }
+                  } catch (e) {}
+                  if (!done && Date.now() >= deadline) {
+                    done = true;
+                    reportCallResult(false);
+                  }
+                  if (done) {
+                    clearInterval(timer);
+                    window.__museCallSearchActive = false;
+                  }
+                }, 500);
+              };
               setInterval(tick, 400);
               var lastObserverRun = 0;
               try {
@@ -1899,6 +2159,7 @@ open class MuseActivity : AppCompatActivity() {
                   lastObserverRun = n;
                   scan();
                   detectIdentity();
+                  detectCallButton();
                 }).observe(document.body, { childList: true, subtree: true, characterData: true });
               } catch (e) {}
               // Sinkronisasi token senyap sekali per halaman (v0.28):
@@ -1911,8 +2172,9 @@ open class MuseActivity : AppCompatActivity() {
                   try { fetchQuotaDirect(false); } catch (e) {}
                 }, 1500);
               }
-              // Deteksi nama sekali setelah halaman tenang.
-              setTimeout(function() { detectIdentity(); }, 2500);
+              // Deteksi nama + tombol telepon sekali setelah
+              // halaman tenang.
+              setTimeout(function() { detectIdentity(); detectCallButton(); }, 2500);
             })();
         """
         private const val PREFS_SWITCH_POS = "switch_button_pos"
