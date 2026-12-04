@@ -30,6 +30,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -216,6 +217,148 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ---- Modal Pengaturan (v0.6) ----
+    // Dibuka dari tombol roda gigi di header. Menampung:
+    // 1) toggle Notifikasi — gabungan izin sistem (v0.5) dan
+    //    saklar internal NotificationHelper (notifications_muted);
+    // 2) tombol "Periksa update" manual (dipindah dari dashboard,
+    //    logika persis tombol v0.21 yang lama);
+    // 3) info aplikasi.
+    // Switch selalu digambar dari status NYATA setiap modal
+    // dibuka, jadi perubahan izin dari Pengaturan HP langsung
+    // tercermin saat modal dibuka lagi.
+
+    private fun showSettingsDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(4), dp(20), 0)
+        }
+
+        // -- Baris Notifikasi + Switch --
+        val notifRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val notifLabel = TextView(this).apply {
+            text = "Notifikasi"
+            textSize = 16f
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f,
+            )
+        }
+        val notifSwitch = Switch(this)
+        notifRow.addView(notifLabel)
+        notifRow.addView(notifSwitch)
+        container.addView(notifRow)
+        val notifHint = TextView(this).apply {
+            textSize = 12f
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            setPadding(0, dp(4), 0, 0)
+        }
+        container.addView(notifHint)
+
+        // Penjaga supaya menggambar ulang posisi switch secara
+        // programatis tidak ikut memicu listener-nya.
+        var bindingSwitch = false
+        fun bindNotifSwitch() {
+            val muted = NotificationHelper.notificationsMuted(this)
+            val systemOk = notificationsReady()
+            bindingSwitch = true
+            notifSwitch.isChecked = !muted && systemOk
+            bindingSwitch = false
+            notifHint.text = when {
+                muted -> "Nonaktif dari aplikasi"
+                !systemOk -> "Belum diizinkan sistem"
+                else -> "Aktif"
+            }
+        }
+        bindNotifSwitch()
+        notifSwitch.setOnCheckedChangeListener { _, isChecked ->
+            if (bindingSwitch) return@setOnCheckedChangeListener
+            if (isChecked) {
+                NotificationHelper.setNotificationsMuted(this, false)
+                if (notificationsReady()) {
+                    bindNotifSwitch()
+                } else {
+                    // Izin sistem belum ada: jalankan alur
+                    // pengaktifan v0.5 (dialog izin bila masih
+                    // bisa, kalau tidak Pengaturan sistem).
+                    // Switch dibiarkan ON secara visual selama
+                    // alur itu berjalan; status sebenarnya
+                    // digambar ulang saat modal dibuka lagi.
+                    notifHint.text = "Belum diizinkan sistem"
+                    onNotificationStatusTapped()
+                }
+            } else {
+                NotificationHelper.setNotificationsMuted(this, true)
+                bindNotifSwitch()
+            }
+        }
+
+        // -- Tombol Periksa update (logika sama persis dengan
+        // tombol dashboard v0.21 yang dipindah ke sini) --
+        val checkUpdateButton = Button(this).apply {
+            text = "Periksa update"
+            isAllCaps = false
+            textSize = 14f
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            background = ContextCompat.getDrawable(context, R.drawable.bg_action_secondary)
+            setPadding(0, dp(12), 0, dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(16) }
+            setOnClickListener { v ->
+                val btn = v as Button
+                btn.text = "Memeriksa update…"
+                btn.isEnabled = false
+                Thread {
+                    val result = UpdateChecker.checkNow(this@MainActivity, force = true)
+                    runOnUiThread {
+                        btn.text = "Periksa update"
+                        btn.isEnabled = true
+                        when (result) {
+                            is UpdateChecker.CheckResult.UpdateAvailable -> {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Update tersedia ${result.info.tag}",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                                refresh()
+                            }
+                            UpdateChecker.CheckResult.UpToDate -> Toast.makeText(
+                                this@MainActivity,
+                                "Sudah versi terbaru",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            else -> { /* Gagal (offline / error API): diam. */ }
+                        }
+                    }
+                }.start()
+            }
+        }
+        container.addView(checkUpdateButton)
+
+        // -- Info aplikasi --
+        val appInfo = TextView(this).apply {
+            text = "Eka Corp v${BuildConfig.VERSION_NAME}\nCreated by telemetry.id"
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            setPadding(0, dp(18), 0, dp(6))
+        }
+        container.addView(appInfo)
+
+        AlertDialog.Builder(this)
+            .setTitle("Pengaturan")
+            .setView(container)
+            .setNegativeButton("Tutup", null)
+            .show()
+    }
+
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     private fun refresh() {
@@ -265,42 +408,35 @@ class MainActivity : AppCompatActivity() {
         titles.addView(subtitle)
         header.addView(logo)
         header.addView(titles)
+        // Tombol Pengaturan (v0.6): roda gigi di ujung kanan
+        // header, sejajar nama aplikasi. Spacer berbobot menekan
+        // tombol ke kanan selebar sisa baris header. Isi modalnya
+        // (toggle notifikasi + Periksa update + info aplikasi)
+        // menampung dua kontrol yang sebelumnya berserak di
+        // dashboard — lihat showSettingsDialog().
+        val headerSpacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 0, 1f)
+        }
+        header.addView(headerSpacer)
+        val settingsButton = Button(this).apply {
+            text = "⚙"
+            textSize = 20f
+            contentDescription = "Pengaturan"
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            background = ContextCompat.getDrawable(context, R.drawable.bg_action_secondary)
+            minimumWidth = 0
+            minWidth = 0
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+            setOnClickListener { showSettingsDialog() }
+        }
+        header.addView(settingsButton)
         listLayout.addView(header)
 
-        // Baris status izin notifikasi (v0.5): izin memang diminta
-        // sekali di onCreate, tapi bila user menolak saat itu,
-        // Android tidak menampilkan dialog lagi dan SEMUA notif
-        // (balasan selesai + menunggu persetujuan) mati diam-diam.
-        // Baris ini membuat statusnya terlihat dan bisa diketuk
-        // untuk memperbaiki. Digambar ulang tiap refresh() — dan
-        // refresh() dipanggil di onResume — jadi status langsung
-        // berubah setelah user kembali dari Pengaturan.
-        val notifReady = notificationsReady()
-        val notifStatus = TextView(this).apply {
-            text = if (notifReady) {
-                "🔔 Notifikasi: Aktif"
-            } else {
-                "🔔 Notifikasi: Belum diizinkan — ketuk untuk mengaktifkan"
-            }
-            textSize = 13f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(
-                ContextCompat.getColor(
-                    context,
-                    if (notifReady) R.color.accent else R.color.accent_orange,
-                ),
-            )
-            background = ContextCompat.getDrawable(context, R.drawable.bg_action_secondary)
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            if (!notifReady) {
-                setOnClickListener { onNotificationStatusTapped() }
-            }
-        }
-        val notifStatusParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-        ).apply { topMargin = dp(14) }
-        listLayout.addView(notifStatus, notifStatusParams)
+        // (Baris status izin notifikasi v0.5 yang dulu tampil di
+        // sini sudah DIPINDAH ke modal Pengaturan sejak v0.6 —
+        // lihat showSettingsDialog(). Statusnya kini berupa
+        // toggle + teks status di dalam modal.)
 
         val accounts = AccountStore.load(this)
 
@@ -961,50 +1097,10 @@ class MainActivity : AppCompatActivity() {
         ).apply { topMargin = dp(8) }
         listLayout.addView(addButton, addParams)
 
-        // Periksa update manual (v0.21): memaksa cek ke GitHub.
-        // Hasil: toast "Update tersedia vX.XX" / "Sudah versi terbaru";
-        // gagal (offline) = diam, sesuai spek.
-        val checkUpdateButton = Button(this).apply {
-            text = "Periksa update"
-            isAllCaps = false
-            textSize = 14f
-            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-            background = ContextCompat.getDrawable(context, R.drawable.bg_action_secondary)
-            setPadding(0, dp(12), 0, dp(12))
-            setOnClickListener { v ->
-                val btn = v as Button
-                btn.text = "Memeriksa update…"
-                btn.isEnabled = false
-                Thread {
-                    val result = UpdateChecker.checkNow(this@MainActivity, force = true)
-                    runOnUiThread {
-                        btn.text = "Periksa update"
-                        btn.isEnabled = true
-                        when (result) {
-                            is UpdateChecker.CheckResult.UpdateAvailable -> {
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    "Update tersedia ${result.info.tag}",
-                                    Toast.LENGTH_LONG,
-                                ).show()
-                                refresh()
-                            }
-                            UpdateChecker.CheckResult.UpToDate -> Toast.makeText(
-                                this@MainActivity,
-                                "Sudah versi terbaru",
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                            else -> { /* Gagal (offline / error API): diam. */ }
-                        }
-                    }
-                }.start()
-            }
-        }
-        val checkUpdateParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-        ).apply { topMargin = dp(8) }
-        listLayout.addView(checkUpdateButton, checkUpdateParams)
+        // (Tombol "Periksa update" manual v0.21 yang dulu tampil
+        // di sini sudah DIPINDAH ke modal Pengaturan sejak v0.6 —
+        // lihat showSettingsDialog(). Banner "Update tersedia"
+        // otomatis di atas tetap ada.)
 
         // Footer
         val footer = TextView(this).apply {

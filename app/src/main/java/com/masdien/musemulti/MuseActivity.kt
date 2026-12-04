@@ -2162,9 +2162,17 @@ open class MuseActivity : AppCompatActivity() {
               // tombol chat biasa tidak ikut terdeteksi. Dedupe
               // lastApprovalPending: lapor hanya saat status
               // berubah (cuplikan diambil saat pertama terdeteksi).
-              // CATATAN: pola UI persetujuan asli muse.ai belum
-              // pernah dilihat — ini tebakan konservatif, perlu
-              // dites user di perangkat.
+              // Penguatan tingkat 1 (v0.6), dari screenshot UI
+              // persetujuan asli muse.ai yang dikirim user:
+              // (c) judul panel "Perlu ditinjau" yang terlihat —
+              // panel persetujuan aslinya memang berjudul begitu,
+              // tapi tombol-tombolnya mungkin belum/tidak terbaca
+              // sinyal (b); (d) item menu "persetujuan" yang
+              // disertai lencana jumlah/titik — panelnya sendiri
+              // belum tentu terbuka, tapi penanda di menu sudah
+              // cukup jadi bukti ada yang menunggu. Teks
+              // "persetujuan" TANPA lencana tidak dihitung (itu
+              // menu biasa).
               var lastApprovalPending = false;
               var APPROVE_RE = /(approve|allow|accept|setuju|setujui|izinkan|ya,?\s*lanjut|lanjutkan)/i;
               var DENY_RE = /(deny|reject|decline|tolak|batalkan)/i;
@@ -2198,6 +2206,108 @@ open class MuseActivity : AppCompatActivity() {
                     if (!visible(b) || !APPROVE_RE.test(signals(b))) continue;
                     var box = findApprovalContainer(b);
                     if (box) return { el: b, container: box };
+                  }
+                } catch (e) {}
+                var panel = findReviewPanel();
+                if (panel) return panel;
+                var badged = findBadgedApprovalItem();
+                if (badged) return badged;
+                return null;
+              }
+              // Sinyal (c) v0.6: judul panel "Perlu ditinjau".
+              // Dicari dari teks LANGSUNG elemen (node teks anak)
+              // supaya yang kena elemen judulnya, bukan kontainer
+              // raksasa yang kebetulan memuat frasa itu. Kontainer
+              // cuplikan: naik leluhur, utamakan leluhur pertama
+              // yang memuat pasangan kata setuju+tolak (isi panel
+              // utuh); kalau tidak ada, leluhur terluar yang
+              // sempat dinaiki.
+              function findReviewPanel() {
+                try {
+                  var cands = document.querySelectorAll(
+                    'h1, h2, h3, h4, h5, h6, [role="heading"], div, span, p, li, section, aside'
+                  );
+                  for (var i = 0; i < cands.length; i++) {
+                    var el = cands[i];
+                    if (!visible(el)) continue;
+                    var own = '';
+                    try {
+                      for (var k = 0; k < el.childNodes.length; k++) {
+                        if (el.childNodes[k].nodeType === 3) own += el.childNodes[k].textContent;
+                      }
+                      if (el.children.length === 0) own = el.textContent || own;
+                    } catch (e) {}
+                    if (own.indexOf('Perlu ditinjau') < 0) continue;
+                    var box = el;
+                    var node = el;
+                    for (var d = 0; d < 6 && node && node !== document.body; d++) {
+                      node = node.parentElement;
+                      if (!node) break;
+                      box = node;
+                      var txt = '';
+                      try { txt = String(node.innerText || ''); } catch (e) {}
+                      if (APPROVE_RE.test(txt) && DENY_RE.test(txt)) break;
+                    }
+                    return { el: el, container: box };
+                  }
+                } catch (e) {}
+                return null;
+              }
+              // Sinyal (d) v0.6: lencana di elemen yang sama atau
+              // saudaranya — angka di aria-label ("Persetujuan,
+              // 2 menunggu"), elemen anak/saudara berteks angka
+              // murni (badge count), atau elemen berpetunjuk
+              // class/data-testid lencana (badge/dot/indicator/
+              // unread/count/pill, biasanya titik penanda).
+              var BADGE_HINT_RE = /(badge|dot|indicator|unread|count|pill)/i;
+              var COUNT_TEXT_RE = /^\s*\d{1,3}\s*$/;
+              function badgeNear(el) {
+                try {
+                  var label = attr(el, 'aria-label');
+                  if (/persetujuan/i.test(label) && /\d/.test(label)) return true;
+                } catch (e) {}
+                var scopes = [el];
+                try {
+                  if (el.parentElement) {
+                    var sibs = el.parentElement.children;
+                    for (var s = 0; s < sibs.length; s++) {
+                      if (sibs[s] !== el) scopes.push(sibs[s]);
+                    }
+                  }
+                } catch (e) {}
+                for (var i = 0; i < scopes.length; i++) {
+                  var pool = [scopes[i]];
+                  try {
+                    var kids = scopes[i].querySelectorAll('*');
+                    for (var j = 0; j < kids.length && j < 40; j++) pool.push(kids[j]);
+                  } catch (e) {}
+                  for (var m = 0; m < pool.length; m++) {
+                    var n = pool[m];
+                    if (n === el || !visible(n)) continue;
+                    var hint = attr(n, 'data-testid') + ' ' +
+                      (typeof n.className === 'string' ? n.className : '');
+                    if (BADGE_HINT_RE.test(hint)) return true;
+                    if (n.children.length === 0 && COUNT_TEXT_RE.test(n.textContent || '')) return true;
+                  }
+                }
+                return false;
+              }
+              function findBadgedApprovalItem() {
+                try {
+                  var els = document.querySelectorAll(
+                    'a, button, [role="button"], [role="menuitem"], li, div, span'
+                  );
+                  for (var i = 0; i < els.length; i++) {
+                    var el = els[i];
+                    if (!visible(el)) continue;
+                    if (signals(el).indexOf('persetujuan') < 0) continue;
+                    // Item menu itu ringkas; kontainer besar yang
+                    // sekadar memuat kata "persetujuan" (panel,
+                    // halaman) bukan item — lewati.
+                    var txt = '';
+                    try { txt = String(el.innerText || el.textContent || ''); } catch (e) {}
+                    if (txt.length > 120) continue;
+                    if (badgeNear(el)) return { el: el, container: el };
                   }
                 } catch (e) {}
                 return null;

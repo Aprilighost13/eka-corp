@@ -26,6 +26,31 @@ object NotificationHelper {
     private const val CHANNEL_ID = "muse_reply_done"
     private const val CHANNEL_NAME = "Muse selesai menjawab"
 
+    // ---- Saklar notifikasi internal (v0.6) ----
+    // Toggle "Notifikasi" di modal Pengaturan dashboard. Bila
+    // flag ini mati, KEDUA fungsi notify di file ini diam —
+    // notifikasi tidak dikirim sama sekali (reply-done maupun
+    // persetujuan), apa pun status izin sistemnya. Ini lapisan
+    // di atas izin sistem: izin boleh aktif, tapi user bisa
+    // membisukan dari dalam aplikasi. Status per-akun (pill ⏳,
+    // ApprovalStore) TIDAK terpengaruh — hanya pengiriman
+    // notifikasinya yang ditahan. Dibaca segar lewat
+    // getSharedPreferences() tiap kali, mengikuti pola store
+    // lain di aplikasi ini (multi-proses).
+    private const val PREFS_NOTIF_SWITCH = "notif_switch"
+    private const val KEY_NOTIFICATIONS_MUTED = "notifications_muted"
+
+    fun notificationsMuted(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NOTIF_SWITCH, Context.MODE_PRIVATE)
+            .getBoolean(KEY_NOTIFICATIONS_MUTED, false)
+
+    fun setNotificationsMuted(context: Context, muted: Boolean) {
+        context.getSharedPreferences(PREFS_NOTIF_SWITCH, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_NOTIFICATIONS_MUTED, muted)
+            .apply()
+    }
+
     fun ensureChannel(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -48,6 +73,7 @@ object NotificationHelper {
         snippet: String,
         activityClass: Class<out MuseActivity>,
     ) {
+        if (notificationsMuted(context)) return
         ensureChannel(context)
         val intent = Intent(context, activityClass).apply {
             addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
@@ -103,6 +129,7 @@ object NotificationHelper {
         snippet: String,
         activityClass: Class<out MuseActivity>,
     ) {
+        if (notificationsMuted(context)) return
         ensureApprovalChannel(context)
         val intent = Intent(context, activityClass).apply {
             addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
