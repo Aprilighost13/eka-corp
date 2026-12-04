@@ -22,6 +22,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -87,6 +88,12 @@ open class MuseActivity : AppCompatActivity() {
 
     /** Callback file chooser yang menunggu hasil pemilih file. */
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
+
+    /** Permintaan izin WebView (mikrofon, v0.3) yang ditahan sambil
+     * menunggu hasil dialog izin runtime RECORD_AUDIO. WebView
+     * mengharuskan request ini dijawab (grant/deny) — menggantung
+     * tanpa jawaban membuat getUserMedia halaman menggantung juga. */
+    private var pendingPermissionRequest: PermissionRequest? = null
 
     /** True saat sesi ini sedang tampil di depan (dipakai NotifyBridge:
      * kalau user sedang melihat sesi ini, tidak perlu notif). */
@@ -191,6 +198,48 @@ open class MuseActivity : AppCompatActivity() {
                             Toast.LENGTH_SHORT,
                         ).show()
                         false
+                    }
+                }
+
+                // Izin mikrofon untuk input suara (v0.3): tanpa
+                // override ini WebView menolak getUserMedia SEKETIKA
+                // (perilaku default = deny semua) — halaman cuma
+                // melihat "mikrofon tidak diizinkan" dan dialog izin
+                // Android tidak pernah muncul. Alur di sini: izin
+                // RECORD_AUDIO sudah ada → grant resource audio
+                // saja; belum ada → tahan request-nya, minta izin
+                // runtime, jawab di onRequestPermissionsResult.
+                // Resource video TIDAK pernah di-grant — aplikasi
+                // memang tidak meminta izin CAMERA.
+                override fun onPermissionRequest(request: PermissionRequest) {
+                    if (PermissionRequest.RESOURCE_AUDIO_CAPTURE !in request.resources) {
+                        request.deny()
+                        return
+                    }
+                    if (ContextCompat.checkSelfPermission(
+                            this@MuseActivity,
+                            android.Manifest.permission.RECORD_AUDIO,
+                        ) == PackageManager.PERMISSION_GRANTED
+                    ) {
+                        request.grant(
+                            arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE),
+                        )
+                    } else {
+                        // Request lama yang belum terjawab ditolak
+                        // dulu supaya tidak ada dua yang menggantung.
+                        pendingPermissionRequest?.deny()
+                        pendingPermissionRequest = request
+                        ActivityCompat.requestPermissions(
+                            this@MuseActivity,
+                            arrayOf(android.Manifest.permission.RECORD_AUDIO),
+                            REQUEST_RECORD_AUDIO,
+                        )
+                    }
+                }
+
+                override fun onPermissionRequestCanceled(request: PermissionRequest) {
+                    if (pendingPermissionRequest === request) {
+                        pendingPermissionRequest = null
                     }
                 }
             }
@@ -482,6 +531,9 @@ open class MuseActivity : AppCompatActivity() {
         if (::webView.isInitialized) {
             webView.destroy()
         }
+        // Request mikrofon yang masih tertahan tidak dijawab di
+        // sini — WebView-nya ikut hancur, jadi cukup lupakan saja.
+        pendingPermissionRequest = null
         super.onDestroy()
     }
 
@@ -491,6 +543,28 @@ open class MuseActivity : AppCompatActivity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_RECORD_AUDIO) {
+            // Jawab request getUserMedia yang ditahan di
+            // onPermissionRequest (v0.3): diizinkan → grant audio
+            // saja; ditolak → deny supaya halaman tahu mikrofon
+            // tidak bisa dipakai (dan kasih tahu user lewat toast).
+            val req = pendingPermissionRequest
+            pendingPermissionRequest = null
+            if (req != null) {
+                if (grantResults.isNotEmpty() &&
+                    grantResults[0] == PackageManager.PERMISSION_GRANTED
+                ) {
+                    req.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                } else {
+                    req.deny()
+                    Toast.makeText(
+                        this,
+                        "Izin mikrofon ditolak — input suara tidak bisa dipakai",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+        }
         if (requestCode == REQUEST_WRITE_STORAGE) {
             val req = pendingDownload
             pendingDownload = null
@@ -927,6 +1001,7 @@ open class MuseActivity : AppCompatActivity() {
         private const val MENU_ADD = 1002
         private const val REQUEST_WRITE_STORAGE = 2001
         private const val FILE_CHOOSER_REQUEST = 2002
+        private const val REQUEST_RECORD_AUDIO = 2003
         /** Intent extra dari dashboard: minta sesi akun ini membuka
          * panel Usage ("Cek token") — v0.24: via guided-click
          * Settings → General/Umum, bukan navigasi URL. */
