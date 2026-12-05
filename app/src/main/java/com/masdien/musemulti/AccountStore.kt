@@ -111,6 +111,29 @@ object AccountStore {
         return free.id
     }
 
+    /**
+     * Pulihkan satu akun dari file cadangan (v0.7): tulis entri
+     * slotId yang DITENTUKAN (bukan slot kosong pertama seperti
+     * addAccount) ke store yang sama yang ditulis alur tambah
+     * akun. Slot tidak dikenal / daftar sudah memuatnya -> untuk
+     * yang sudah ada, namanya diperbarui; slot asing diabaikan.
+     */
+    fun restoreAccount(context: Context, slotId: String, name: String) {
+        if (AccountRegistry.slotById(slotId) == null) return
+        val current = load(context).toMutableList()
+        val idx = current.indexOfFirst { it.first == slotId }
+        val displayName = sanitize(name)
+        if (idx >= 0) {
+            if (displayName.isNotBlank()) current[idx] = slotId to displayName
+        } else {
+            if (current.size >= AccountRegistry.slots.size) return
+            current.add(slotId to displayName.ifBlank {
+                AccountRegistry.slotById(slotId)!!.defaultName
+            })
+        }
+        save(context, current)
+    }
+
     private fun sanitize(name: String): String =
         name.trim().replace(";", "").replace(":", "").replace("\n", " ").take(30)
 }

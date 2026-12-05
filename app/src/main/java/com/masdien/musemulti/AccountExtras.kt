@@ -75,6 +75,138 @@ object CallStore {
     }
 }
 
+object AccountEmailStore {
+    private const val PREFS = "account_emails"
+
+    /** Email asli akun (dari pusat akun Meta, v0.7); "" kalau
+     * belum pernah diambil. */
+    fun get(context: Context, slotId: String): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(slotId, "")
+            ?.trim()
+            .orEmpty()
+
+    /** Simpan email hasil "Ambil email"; kosong = abaikan. */
+    fun set(context: Context, slotId: String, email: String) {
+        val clean = email.trim()
+        if (clean.isEmpty()) return
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(slotId, clean)
+            .apply()
+    }
+
+    /** Hapus email (dipanggil saat akun dihapus). */
+    fun clear(context: Context, slotId: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .remove(slotId)
+            .apply()
+    }
+}
+
+/**
+ * Cookie mentah per akun per domain (v0.7, SharedPreferences
+ * "account_cookies", key = "<slotId>|<domain>"). Ditulis oleh
+ * proses sesi akun itu sendiri (pemilik CookieManager-nya) tiap
+ * halaman selesai dimuat, dipakai dashboard untuk ekspor sesi.
+ * Ini cookie sesi login — perlakukan seperti kata sandi.
+ */
+object CookieStore {
+    private const val PREFS = "account_cookies"
+
+    /** Domain yang cookie-nya ditangkap untuk ekspor/impor. */
+    val DOMAINS = listOf("muse.ai", "www.meta.com", "accountscenter.meta.com")
+
+    private fun key(slotId: String, domain: String) = "$slotId|$domain"
+
+    /** Simpan cookie satu domain — hanya menulis bila berubah,
+     * supaya tidak menulis disk tiap halaman dimuat. */
+    fun set(context: Context, slotId: String, domain: String, cookie: String) {
+        if (cookie.isBlank()) return
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val k = key(slotId, domain)
+        if (prefs.getString(k, null) == cookie) return
+        prefs.edit().putString(k, cookie).apply()
+    }
+
+    /** Semua cookie tersimpan satu akun: domain -> string cookie. */
+    fun allForSlot(context: Context, slotId: String): Map<String, String> {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val prefix = "$slotId|"
+        return prefs.all.entries
+            .filter { it.key.startsWith(prefix) && it.value is String }
+            .associate { it.key.removePrefix(prefix) to (it.value as String) }
+            .filterValues { it.isNotBlank() }
+    }
+
+    /** Hapus semua cookie tersimpan akun (saat akun dihapus). */
+    fun clear(context: Context, slotId: String) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val prefix = "$slotId|"
+        val editor = prefs.edit()
+        prefs.all.keys.filter { it.startsWith(prefix) }.forEach { editor.remove(it) }
+        editor.apply()
+    }
+}
+
+/**
+ * Cookie hasil impor yang MENUNGGU diterapkan (v0.7,
+ * SharedPreferences "account_cookie_import", key = slotId,
+ * value = JSON {domain: cookieString}). Ditulis dashboard (dari
+ * file cadangan atau tempel manual); diterapkan & dihapus oleh
+ * proses sesi akun itu sendiri di MuseActivity.onCreate,
+ * sebelum WebView memuat muse.ai.
+ */
+object CookieImportStore {
+    private const val PREFS = "account_cookie_import"
+
+    fun set(context: Context, slotId: String, cookiesJson: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(slotId, cookiesJson)
+            .apply()
+    }
+
+    fun get(context: Context, slotId: String): String? =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(slotId, null)
+            ?.takeIf { it.isNotBlank() }
+
+    fun remove(context: Context, slotId: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .remove(slotId)
+            .apply()
+    }
+
+    /** Hapus antrean impor (dipanggil saat akun dihapus). */
+    fun clear(context: Context, slotId: String) = remove(context, slotId)
+}
+
+/**
+ * Pengaturan aplikasi global (v0.7, SharedPreferences
+ * "app_settings"). Semua proses membaca segar lewat
+ * getSharedPreferences() tiap kali — penting untuk
+ * isAutoApproveEnabled() yang dipanggil dari proses sesi.
+ */
+object AppSettings {
+    private const val PREFS = "app_settings"
+    private const val KEY_AUTO_APPROVE = "auto_approve_safe"
+
+    /** Saklar "Setujui otomatis yang aman" (v0.7). Default MATI. */
+    fun isAutoApproveEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTO_APPROVE, false)
+
+    fun setAutoApproveEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_APPROVE, enabled)
+            .apply()
+    }
+}
+
 object ApprovalStore {
     private const val PREFS = "account_approval"
 
@@ -93,11 +225,36 @@ object ApprovalStore {
         prefs.edit().putBoolean(slotId, pending).apply()
     }
 
+    // ---- Catatan auto approve terakhir (v0.7) ----
+    // Key turunan di prefs yang sama: "<slotId>|auto_at" (waktu)
+    // dan "<slotId>|auto_snippet" (cuplikan panel yang disetujui
+    // otomatis). Dashboard menampilkannya di Detail akun.
+
+    private fun autoAtKey(slotId: String) = "$slotId|auto_at"
+    private fun autoSnippetKey(slotId: String) = "$slotId|auto_snippet"
+
+    fun setLastAutoApproved(context: Context, slotId: String, snippet: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(autoAtKey(slotId), System.currentTimeMillis())
+            .putString(autoSnippetKey(slotId), snippet.trim().take(140))
+            .apply()
+    }
+
+    /** Cuplikan persetujuan otomatis terakhir; "" kalau belum pernah. */
+    fun lastAutoApprovedSnippet(context: Context, slotId: String): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(autoSnippetKey(slotId), "")
+            ?.trim()
+            .orEmpty()
+
     /** Hapus flag (dipanggil saat akun dihapus). */
     fun clear(context: Context, slotId: String) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .remove(slotId)
+            .remove(autoAtKey(slotId))
+            .remove(autoSnippetKey(slotId))
             .apply()
     }
 }

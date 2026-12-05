@@ -162,4 +162,64 @@ object NotificationHelper {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(2000 + slotIndex)
     }
+
+    // ---- Notifikasi "Disetujui otomatis" (v0.7) ----
+    // Channel yang sama dengan "Menunggu persetujuan", ID
+    // terpisah 3000 + nomor slot supaya tidak menimpa notif
+    // persetujuan yang sedang menunggu (2000+).
+
+    fun notifyAutoApproved(
+        context: Context,
+        accountName: String,
+        slotIndex: Int,
+        snippet: String,
+        activityClass: Class<out MuseActivity>,
+    ) {
+        if (notificationsMuted(context)) return
+        ensureApprovalChannel(context)
+        val intent = Intent(context, activityClass).apply {
+            addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+        }
+        val pending = PendingIntent.getActivity(
+            context,
+            3000 + slotIndex,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val text = snippet.ifEmpty { "Permintaan persetujuan disetujui otomatis" }
+        val notif = Notification.Builder(context, APPROVAL_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("Disetujui otomatis — $accountName")
+            .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .build()
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(3000 + slotIndex, notif)
+    }
+
+    // ---- Tes notifikasi (v0.7) ----
+    // Notif contoh SEKETIKA atas permintaan eksplisit user dari
+    // modal Pengaturan, untuk memisahkan masalah "jalur
+    // notifikasi" dari masalah "deteksi". SENGAJA tidak
+    // memeriksa saklar bisu internal: tes ini justru alat
+    // diagnosisnya — kalau tes ini saja tidak muncul, masalahnya
+    // di izin/saluran sistem, bukan di deteksi halaman.
+
+    fun notifyTest(context: Context) {
+        ensureChannel(context)
+        val notif = Notification.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("Tes notifikasi — Eka Corp")
+            .setContentText("Kalau ini muncul, jalur notifikasi sehat.")
+            .setStyle(
+                Notification.BigTextStyle()
+                    .bigText("Kalau ini muncul, jalur notifikasi sehat."),
+            )
+            .setAutoCancel(true)
+            .build()
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(9999, notif)
+    }
 }

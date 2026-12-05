@@ -33,12 +33,22 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import android.text.InputType
+import android.util.Base64
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -82,6 +92,57 @@ class MainActivity : AppCompatActivity() {
                 }
                 refresh()
             }
+        }
+
+    /** Kata sandi ekspor yang menunggu file tujuannya dipilih
+     * (v0.7) — hanya disimpan di memori selama dialog pemilih
+     * file sistem tampil, tidak pernah ditulis ke disk. */
+    private var pendingExportPassword: String? = null
+
+    /** Penulis file cadangan terenkripsi (v0.7): user memilih
+     * lokasi lewat dialog sistem (ACTION_CREATE_DOCUMENT);
+     * isi file dibangun + dienkripsi di thread latar. */
+    private val exportPicker =
+        registerForActivityResult(
+            ActivityResultContracts.CreateDocument("application/octet-stream"),
+        ) { uri: Uri? ->
+            val password = pendingExportPassword
+            pendingExportPassword = null
+            if (uri == null || password == null) return@registerForActivityResult
+            Thread {
+                val ok = try {
+                    val bytes = buildEncryptedBackup(password)
+                    contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+                runOnUiThread {
+                    Toast.makeText(
+                        this,
+                        if (ok) "File cadangan sesi tersimpan" else "Gagal menulis file cadangan",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }.start()
+        }
+
+    /** Pembaca file cadangan terenkripsi (v0.7): user memilih
+     * file (ACTION_OPEN_DOCUMENT), lalu diminta kata sandinya;
+     * dekripsi + penerapan di thread latar. */
+    private val importPicker =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+            if (uri == null) return@registerForActivityResult
+            val bytes = try {
+                contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            } catch (_: Exception) {
+                null
+            }
+            if (bytes == null) {
+                Toast.makeText(this, "Tidak bisa membaca file itu", Toast.LENGTH_LONG).show()
+                return@registerForActivityResult
+            }
+            showImportPasswordDialog(bytes)
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -298,6 +359,60 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // -- Saklar Setujui otomatis yang aman (v0.7) --
+        val autoRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(14), 0, 0)
+        }
+        val autoLabel = TextView(this).apply {
+            text = "Setujui otomatis yang aman"
+            textSize = 16f
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f,
+            )
+        }
+        val autoSwitch = Switch(this).apply {
+            isChecked = AppSettings.isAutoApproveEnabled(this@MainActivity)
+            setOnCheckedChangeListener { _, checked ->
+                AppSettings.setAutoApproveEnabled(this@MainActivity, checked)
+            }
+        }
+        autoRow.addView(autoLabel)
+        autoRow.addView(autoSwitch)
+        container.addView(autoRow)
+        val autoHint = TextView(this).apply {
+            text = "Panel persetujuan yang aman diklik Izinkan sendiri. " +
+                "Yang berbahaya (hapus, bayar, ganti kata sandi, keluar akun) tetap menunggu Pak Bos."
+            textSize = 12f
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            setPadding(0, dp(4), 0, 0)
+        }
+        container.addView(autoHint)
+
+        // -- Tombol Tes notifikasi (v0.7): memisahkan jalur
+        // pengiriman dari pendeteksi — sekali ketuk, notifikasi
+        // contoh langsung dikirim saat itu juga. --
+        container.addView(makeSettingsButton("Tes notifikasi") {
+            NotificationHelper.notifyTest(this)
+            Toast.makeText(
+                this,
+                "Notifikasi tes dikirim — periksa panel notifikasi",
+                Toast.LENGTH_SHORT,
+            ).show()
+        })
+
+        // -- Ekspor / impor sesi terenkripsi (v0.7) --
+        container.addView(makeSettingsButton("Ekspor sesi (file terenkripsi)") {
+            showExportPasswordDialog()
+        })
+        container.addView(makeSettingsButton("Impor sesi") {
+            importPicker.launch(arrayOf("*/*"))
+        })
+
         // -- Tombol Periksa update (logika sama persis dengan
         // tombol dashboard v0.21 yang dipindah ke sini) --
         val checkUpdateButton = Button(this).apply {
@@ -356,6 +471,223 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Pengaturan")
             .setView(container)
             .setNegativeButton("Tutup", null)
+            .show()
+    }
+
+    /** Tombol lebar penuh gaya modal Pengaturan (v0.7). */
+    private fun makeSettingsButton(label: String, onClick: () -> Unit): Button =
+        Button(this).apply {
+            text = label
+            isAllCaps = false
+            textSize = 14f
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            background = ContextCompat.getDrawable(context, R.drawable.bg_action_secondary)
+            setPadding(0, dp(12), 0, dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(12) }
+            setOnClickListener { onClick() }
+        }
+
+    /** Dialog kata sandi ekspor (v0.7): dua isian (baru +
+     * konfirmasi, min. 6 karakter). Kata sandi hanya disimpan
+     * di memori sampai file tujuan dipilih lewat exportPicker. */
+    private fun showExportPasswordDialog() {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        val pw1 = EditText(this).apply {
+            hint = "Kata sandi file cadangan"
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        val pw2 = EditText(this).apply {
+            hint = "Ulangi kata sandi"
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        layout.addView(pw1)
+        layout.addView(pw2)
+        AlertDialog.Builder(this)
+            .setTitle("Ekspor sesi terenkripsi")
+            .setMessage("File ini berisi cookie login semua akun — setara kata sandi. Kata sandinya tidak disimpan aplikasi; kalau lupa, file tidak bisa dibuka lagi.")
+            .setView(layout)
+            .setPositiveButton("Pilih file") { _, _ ->
+                val a = pw1.text.toString()
+                val b = pw2.text.toString()
+                when {
+                    a.length < 6 -> Toast.makeText(
+                        this, "Kata sandi minimal 6 karakter", Toast.LENGTH_LONG,
+                    ).show()
+                    a != b -> Toast.makeText(
+                        this, "Kata sandi tidak sama", Toast.LENGTH_LONG,
+                    ).show()
+                    else -> {
+                        pendingExportPassword = a
+                        exportPicker.launch("eka-corp-backup.ekabak")
+                    }
+                }
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    /** Dialog kata sandi impor (v0.7), dipanggil setelah file
+     * dipilih lewat importPicker. Dekripsi di thread latar. */
+    private fun showImportPasswordDialog(bytes: ByteArray) {
+        val input = EditText(this).apply {
+            hint = "Kata sandi file cadangan"
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Impor sesi")
+            .setMessage("Masukkan kata sandi yang dipakai saat mengekspor file ini.")
+            .setView(input)
+            .setPositiveButton("Impor") { _, _ ->
+                val password = input.text.toString()
+                Thread {
+                    val ok = applyEncryptedBackup(bytes, password)
+                    runOnUiThread {
+                        if (ok) {
+                            refresh()
+                            Toast.makeText(
+                                this,
+                                "Sesi diimpor — buka tiap akun untuk menerapkan cookienya",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        } else {
+                            Toast.makeText(
+                                this,
+                                "Gagal membuka file — kata sandi salah atau file rusak",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    }
+                }.start()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    /** Kunci AES-256 dari kata sandi (PBKDF2-HmacSHA256,
+     * 100 ribu iterasi) untuk amplop cadangan (v0.7). */
+    private fun deriveBackupKey(password: String, salt: ByteArray): SecretKeySpec {
+        val spec = PBEKeySpec(password.toCharArray(), salt, 100_000, 256)
+        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+        return SecretKeySpec(factory.generateSecret(spec).encoded, "AES")
+    }
+
+    /** Bangun isi file cadangan terenkripsi (v0.7): JSON akun
+     * (label, jabatan, email, cookie per domain) dienkripsi
+     * AES-GCM; amplop luar {salt, iv, data} Base64. */
+    private fun buildEncryptedBackup(password: String): ByteArray {
+        val accounts = JSONArray()
+        for ((slotId, name) in AccountStore.load(this)) {
+            val obj = JSONObject()
+            obj.put("slotId", slotId)
+            obj.put("name", name)
+            obj.put("role", AccountRoleStore.get(this, slotId))
+            obj.put("email", AccountEmailStore.get(this, slotId))
+            val cookies = JSONObject()
+            for ((domain, cookie) in CookieStore.allForSlot(this, slotId)) {
+                cookies.put(domain, cookie)
+            }
+            obj.put("cookies", cookies)
+            accounts.put(obj)
+        }
+        val root = JSONObject()
+        root.put("app", "eka-corp-backup")
+        root.put("version", 1)
+        root.put("exportedAt", System.currentTimeMillis())
+        root.put("accounts", accounts)
+        val plain = root.toString().toByteArray(Charsets.UTF_8)
+        val random = SecureRandom()
+        val salt = ByteArray(16).also { random.nextBytes(it) }
+        val iv = ByteArray(12).also { random.nextBytes(it) }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, deriveBackupKey(password, salt), GCMParameterSpec(128, iv))
+        val envelope = JSONObject()
+        envelope.put("salt", Base64.encodeToString(salt, Base64.NO_WRAP))
+        envelope.put("iv", Base64.encodeToString(iv, Base64.NO_WRAP))
+        envelope.put("data", Base64.encodeToString(cipher.doFinal(plain), Base64.NO_WRAP))
+        return envelope.toString().toByteArray(Charsets.UTF_8)
+    }
+
+    /** Dekripsi + terapkan file cadangan (v0.7): label, jabatan
+     * dan email dipulihkan langsung; cookie ditulis ke antrean
+     * impor dan diterapkan proses sesi akun itu sendiri saat
+     * akun berikutnya dibuka. false = kata sandi salah / file
+     * bukan cadangan Eka Corp / rusak. */
+    private fun applyEncryptedBackup(bytes: ByteArray, password: String): Boolean {
+        return try {
+            val envelope = JSONObject(String(bytes, Charsets.UTF_8))
+            val salt = Base64.decode(envelope.getString("salt"), Base64.DEFAULT)
+            val iv = Base64.decode(envelope.getString("iv"), Base64.DEFAULT)
+            val data = Base64.decode(envelope.getString("data"), Base64.DEFAULT)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                deriveBackupKey(password, salt),
+                GCMParameterSpec(128, iv),
+            )
+            val root = JSONObject(String(cipher.doFinal(data), Charsets.UTF_8))
+            if (root.optString("app") != "eka-corp-backup") return false
+            val accounts = root.optJSONArray("accounts") ?: return false
+            for (i in 0 until accounts.length()) {
+                val obj = accounts.getJSONObject(i)
+                val slotId = obj.optString("slotId")
+                if (slotId.isBlank()) continue
+                AccountStore.restoreAccount(this, slotId, obj.optString("name"))
+                val role = obj.optString("role")
+                if (role.isNotBlank()) AccountRoleStore.set(this, slotId, role)
+                val email = obj.optString("email")
+                if (email.isNotBlank()) AccountEmailStore.set(this, slotId, email)
+                val cookies = obj.optJSONObject("cookies")
+                if (cookies != null && cookies.length() > 0) {
+                    CookieImportStore.set(this, slotId, cookies.toString())
+                }
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** Impor cookie tempel untuk satu akun (v0.7): teks ditempel
+     * dianggap string header Cookie untuk domain muse.ai;
+     * ditulis ke antrean impor, diterapkan saat akun dibuka. */
+    private fun showPasteCookieDialog(slotId: String, name: String) {
+        val input = EditText(this).apply {
+            hint = "Tempel cookie di sini (format: nama=nilai; nama2=nilai2)"
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            minLines = 4
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Impor cookie — $name")
+            .setMessage("Cookie ditempel sebagai cookie muse.ai akun ini dan diterapkan saat akun dibuka berikutnya.")
+            .setView(input)
+            .setPositiveButton("Simpan") { _, _ ->
+                val text = input.text.toString().trim()
+                if (text.isBlank()) {
+                    Toast.makeText(this, "Cookie kosong", Toast.LENGTH_SHORT).show()
+                } else {
+                    val cookies = JSONObject()
+                    cookies.put("muse.ai", text)
+                    CookieImportStore.set(this, slotId, cookies.toString())
+                    Toast.makeText(
+                        this,
+                        "Cookie disimpan — buka akun $name untuk menerapkannya",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+            .setNegativeButton("Batal", null)
             .show()
     }
 
@@ -1068,6 +1400,74 @@ class MainActivity : AppCompatActivity() {
             }
             detail.addView(tokenButton)
 
+            // Baris email (v0.7): email asli akun dari pusat akun
+            // Meta, diambil lewat tombol "Ambil email" di bawah.
+            val email = AccountEmailStore.get(this, slotId)
+            val emailView = TextView(this).apply {
+                text = if (email.isNotEmpty()) "Email: $email" else "Email: belum diambil"
+                textSize = 12f
+                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(64), dp(8), 0, 0)
+            }
+            detail.addView(emailView)
+
+            // Catatan persetujuan otomatis terakhir (v0.7): hanya
+            // tampil bila auto approve pernah bekerja di akun ini.
+            val lastAuto = ApprovalStore.lastAutoApprovedSnippet(this, slotId)
+            if (lastAuto.isNotEmpty()) {
+                val autoView = TextView(this).apply {
+                    text = "Terakhir disetujui otomatis: $lastAuto"
+                    textSize = 12f
+                    setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(dp(64), dp(4), 0, 0)
+                }
+                detail.addView(autoView)
+            }
+
+            // Baris tombol email + cookie (v0.7): "Ambil email"
+            // membuka sesi akun ini dalam mode ambil email;
+            // "Impor cookie" menempel cookie muse.ai yang
+            // diterapkan saat akun dibuka berikutnya.
+            val mailRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(8), 0, 0)
+            }
+            val fetchEmailButton = Button(this).apply {
+                text = "Ambil email"
+                isAllCaps = false
+                textSize = 13f
+                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                background = ContextCompat.getDrawable(context, R.drawable.bg_action_secondary)
+                setPadding(0, dp(8), 0, dp(8))
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1f,
+                ).apply { marginEnd = dp(6) }
+                setOnClickListener { openAccount(slot.activity, fetchEmail = true) }
+            }
+            val pasteCookieButton = Button(this).apply {
+                text = "Impor cookie"
+                isAllCaps = false
+                textSize = 13f
+                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                background = ContextCompat.getDrawable(context, R.drawable.bg_action_secondary)
+                setPadding(0, dp(8), 0, dp(8))
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1f,
+                ).apply { marginStart = dp(6) }
+                setOnClickListener { showPasteCookieDialog(slotId, name) }
+            }
+            mailRow.addView(fetchEmailButton)
+            mailRow.addView(pasteCookieButton)
+            detail.addView(mailRow)
+
             // Wadah detail ditempel terakhir: tampil di bawah bar
             // token yang selalu kelihatan (atau menggantung GONE
             // sama sekali saat kartu tertutup).
@@ -1386,6 +1786,9 @@ class MainActivity : AppCompatActivity() {
                 AccountRoleStore.clear(this, slotId)
                 CallStore.clear(this, slotId)
                 ApprovalStore.clear(this, slotId)
+                AccountEmailStore.clear(this, slotId)
+                CookieStore.clear(this, slotId)
+                CookieImportStore.clear(this, slotId)
                 deleteAccountPhoto(slotId)
                 refresh()
                 Toast.makeText(this, "Akun $name dihapus", Toast.LENGTH_SHORT).show()
@@ -1398,11 +1801,13 @@ class MainActivity : AppCompatActivity() {
         activity: Class<out MuseActivity>,
         usage: Boolean = false,
         call: Boolean = false,
+        fetchEmail: Boolean = false,
     ) {
         val intent = Intent(this, activity).apply {
             addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
             if (usage) putExtra(MuseActivity.EXTRA_USAGE, true)
             if (call) putExtra(MuseActivity.EXTRA_CALL, true)
+            if (fetchEmail) putExtra(MuseActivity.EXTRA_FETCH_EMAIL, true)
         }
         startActivity(intent)
     }

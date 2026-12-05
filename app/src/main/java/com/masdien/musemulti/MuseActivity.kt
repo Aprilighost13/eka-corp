@@ -134,6 +134,16 @@ open class MuseActivity : AppCompatActivity() {
     private val tokenCheckHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var tokenCheckWatchdog: Runnable? = null
 
+    /** Mode "Ambil email" (v0.7): sesi dibuka dari tombol di
+     * Detail dashboard untuk membaca email asli akun dari pusat
+     * akun Meta, BUKAN untuk chat — WebView memuat
+     * accountscenter.meta.com, EMAIL_JS mencari alamat email di
+     * halamannya, lalu activity selesai dan kembali ke dashboard. */
+    private var fetchEmailMode = false
+    /** Penjaga satu kali: hasil email hanya diproses sekali,
+     * walau onPageFinished terpanggil berkali-kali (SPA/redirect). */
+    private var fetchEmailHandled = false
+
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -143,6 +153,17 @@ open class MuseActivity : AppCompatActivity() {
         // tidak mengulang penekanan tombol panggilan.
         callStartHandled =
             savedInstanceState?.getBoolean(STATE_CALL_HANDLED, false) ?: false
+
+        // Cookie hasil impor yang menunggu (v0.7): pasang ke
+        // CookieManager proses ini SEBELUM WebView memuat
+        // muse.ai, supaya sesi langsung masuk dengan cookie
+        // impor. Ditulis dashboard ke CookieImportStore (dari
+        // file cadangan terenkripsi atau tempel manual di
+        // Detail). Antrean dihapus setelah diterapkan.
+        applyPendingCookieImport()
+
+        // Mode "Ambil email" (v0.7): ditentukan intent pembuka.
+        fetchEmailMode = intent.getBooleanExtra(EXTRA_FETCH_EMAIL, false)
 
         webView = WebView(this).apply {
             settings.javaScriptEnabled = true // muse.ai butuh JS
@@ -179,6 +200,24 @@ open class MuseActivity : AppCompatActivity() {
                     // persen sisa + reset dari layar Usage — lihat
                     // TOKEN_JS. Best-effort, diam kalau tidak ketemu.
                     view.evaluateJavascript(TOKEN_JS, null)
+                    // Tangkap cookie sesi (v0.7): proses ini pemilik
+                    // CookieManager akun ini — simpan cookie mentah
+                    // per domain ke CookieStore untuk ekspor sesi
+                    // dari dashboard. Hanya menulis bila berubah.
+                    captureSessionCookies()
+                    // Mode "Ambil email" (v0.7): halaman pusat akun
+                    // Meta selesai dimuat -> beri waktu SPA-nya
+                    // menggambar, lalu cari alamat email di teks
+                    // halaman lewat EMAIL_JS (sekali saja).
+                    if (fetchEmailMode && !fetchEmailHandled &&
+                        url.contains("accountscenter.meta.com")
+                    ) {
+                        view.postDelayed({
+                            if (!fetchEmailHandled) {
+                                view.evaluateJavascript(EMAIL_JS, null)
+                            }
+                        }, 1500)
+                    }
                     // "Cek token" dari dashboard (v0.24, diperkuat
                     // v0.25, alur v0.28): TOKEN_JS mencoba Server
                     // Action dulu (tanpa buka Settings), lalu fallback
@@ -323,7 +362,12 @@ open class MuseActivity : AppCompatActivity() {
             if (intent.getBooleanExtra(EXTRA_CALL, false) && !callStartHandled) {
                 callStartPending = true
             }
-            loadUrl("https://muse.ai")
+            // Mode "Ambil email" (v0.7) memuat pusat akun Meta;
+            // mode biasa tetap muse.ai seperti sebelumnya.
+            loadUrl(
+                if (fetchEmailMode) "https://accountscenter.meta.com/"
+                else "https://muse.ai",
+            )
         }
 
         // Tombol switch akun: pill gelap di pojok kanan atas,
@@ -585,6 +629,74 @@ open class MuseActivity : AppCompatActivity() {
     /** Slot akun sesi ini (dari class activity-nya). */
     private fun mySlotId(): String? =
         AccountRegistry.slots.firstOrNull { it.activity == this::class.java }?.id
+
+    /**
+     * Terapkan cookie impor yang menunggu untuk akun ini (v0.7).
+     * CookieManager proses ini hanya melihat cookie akun ini,
+     * jadi memasang di sini aman per akun. Setiap pasangan
+     * "nama=nilai" dari string cookie per domain dipasang satu
+     * per satu, lalu antreannya dihapus. Dipanggil di onCreate
+     * SEBELUM WebView dibuat/dimuat.
+     */
+    private fun applyPendingCookieImport() {
+        val slotId = mySlotId() ?: return
+        val pending = CookieImportStore.get(this, slotId) ?: return
+        try {
+            val json = org.json.JSONObject(pending)
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            val domains = json.keys()
+            var applied = 0
+            while (domains.hasNext()) {
+                val domain = domains.next()
+                val cookieString = json.optString(domain, "")
+                if (cookieString.isBlank()) continue
+                val url = "https://$domain/"
+                cookieString.split(";")
+                    .map { it.trim() }
+                    .filter { it.contains("=") }
+                    .forEach { pair ->
+                        cm.setCookie(url, pair)
+                        applied++
+                    }
+            }
+            cm.flush()
+            if (applied > 0) {
+                Toast.makeText(
+                    this,
+                    "Cookie impor diterapkan",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        } catch (_: Exception) {
+            // Format antrean rusak: abaikan isinya, tetap hapus
+            // supaya tidak dicoba ulang selamanya.
+        } finally {
+            CookieImportStore.remove(this, slotId)
+        }
+    }
+
+    /**
+     * Tangkap cookie sesi akun ini untuk ekspor (v0.7): baca
+     * CookieManager untuk domain Muse + Meta dan simpan yang
+     * tidak kosong ke CookieStore. CookieStore.set() sendiri
+     * hanya menulis bila nilainya berubah.
+     */
+    private fun captureSessionCookies() {
+        val slotId = mySlotId() ?: return
+        try {
+            val cm = CookieManager.getInstance()
+            for (domain in CookieStore.DOMAINS) {
+                val cookie = cm.getCookie("https://$domain/")
+                if (!cookie.isNullOrBlank()) {
+                    CookieStore.set(this, slotId, domain, cookie)
+                }
+            }
+        } catch (_: Exception) {
+            // Best-effort: gagal menangkap cookie tidak boleh
+            // mengganggu sesi.
+        }
+    }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -1083,6 +1195,85 @@ open class MuseActivity : AppCompatActivity() {
             )
         }
 
+        /** Hasil "Ambil email" (v0.7, dari EMAIL_JS di halaman
+         * pusat akun Meta): email pertama yang masuk akal dari
+         * teks halaman, atau string kosong kalau tidak ketemu
+         * (halaman login / belum tertaut). Disimpan ke
+         * AccountEmailStore, user diberi tahu lewat toast, lalu
+         * activity selesai kembali ke dashboard. Sekali saja —
+         * panggilan berikutnya diabaikan. */
+        @JavascriptInterface
+        fun onEmailDetected(email: String) {
+            val slotId =
+                AccountRegistry.slots.firstOrNull {
+                    it.activity == this@MuseActivity::class.java
+                }?.id ?: return
+            runOnUiThread {
+                if (fetchEmailHandled) return@runOnUiThread
+                fetchEmailHandled = true
+                val clean = email.trim()
+                if (clean.isNotEmpty()) {
+                    AccountEmailStore.set(this@MuseActivity, slotId, clean)
+                    Toast.makeText(
+                        this@MuseActivity,
+                        "Email tersimpan: $clean",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                } else {
+                    Toast.makeText(
+                        this@MuseActivity,
+                        "Email tidak terbaca di halaman ini",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+                finish()
+            }
+        }
+
+        /** Saklar "Setujui otomatis yang aman" (v0.7) untuk
+         * TOKEN_JS: dibaca segar dari AppSettings tiap panggilan
+         * (SharedPreferences antar-proses bisa basi bila di-cache,
+         * jadi jangan simpan hasilnya). */
+        @JavascriptInterface
+        fun isAutoApproveEnabled(): Boolean =
+            AppSettings.isAutoApproveEnabled(this@MuseActivity)
+
+        /** Laporan TOKEN_JS bahwa satu permintaan persetujuan
+         * barusan disetujui OTOMATIS (v0.7): catat kejadian
+         * terakhirnya di ApprovalStore (tampil di Detail akun)
+         * dan kirim notif "Disetujui otomatis" — NotificationHelper
+         * sendiri yang menahan bila saklar notifikasi internal
+         * sedang mati. */
+        @JavascriptInterface
+        fun onAutoApproved(snippet: String) {
+            val slotId =
+                AccountRegistry.slots.firstOrNull {
+                    it.activity == this@MuseActivity::class.java
+                }?.id ?: return
+            ApprovalStore.setLastAutoApproved(
+                this@MuseActivity,
+                slotId,
+                snippet.trim(),
+            )
+            val slotIndex =
+                AccountRegistry.slots.indexOfFirst {
+                    it.activity == this@MuseActivity::class.java
+                }
+            if (slotIndex < 0) return
+            val name = AccountStore.load(this@MuseActivity)
+                .firstOrNull { (id, _) ->
+                    AccountRegistry.slotById(id)?.activity ==
+                        this@MuseActivity::class.java
+                }?.second ?: "Muse"
+            NotificationHelper.notifyAutoApproved(
+                this@MuseActivity,
+                name,
+                slotIndex,
+                snippet.trim(),
+                this@MuseActivity::class.java,
+            )
+        }
+
         /** Hasil pencarian tombol panggilan (v0.4, dari
          * __museStartCall): ketemu = tombol sudah ditekan (atau
          * panggilan memang sedang berjalan) dan tidak ada yang
@@ -1212,6 +1403,10 @@ open class MuseActivity : AppCompatActivity() {
          * tombol panggilan Muse begitu halaman termuat (v0.4,
          * tombol "Telepon" di kartu akun). */
         const val EXTRA_CALL = "extra_call"
+        /** Intent extra dari dashboard: minta sesi akun ini
+         * membuka pusat akun Meta untuk membaca email asli akun
+         * ("Ambil email" di Detail kartu, v0.7). */
+        const val EXTRA_FETCH_EMAIL = "extra_fetch_email"
         /** JALUR LAMA (v0.23, SUDAH TIDAK DIPAKAI): layar Usage
          * diduga ada di URL "https://muse.ai/settings/usage".
          * Koreksi user 3 Des: meter token sebenarnya ada di dalam
@@ -2312,6 +2507,57 @@ open class MuseActivity : AppCompatActivity() {
                 } catch (e) {}
                 return null;
               }
+              // Setujui otomatis yang aman (v0.7): hanya berjalan
+              // saat saklar di Pengaturan dashboard MENYALA
+              // (ditanya ke native lewat isAutoApproveEnabled
+              // tiap kali — tidak di-cache di JS). Teks panel
+              // diperiksa daftar kata BERBAHAYA: kalau memuat
+              // salah satunya, TIDAK diklik — laporan
+              // onApprovalDetected biasa yang berlaku, user yang
+              // memutuskan. Aman -> cari tombol setuju di dalam
+              // kontainer panel (atau elemen temuan itu sendiri
+              // bila dia tombolnya), klik, lalu lapor lewat
+              // onAutoApproved. Dipanggil hanya pada transisi
+              // pending false->true dari detectApproval, jadi
+              // satu panel hanya dicoba sekali.
+              var DANGER_RE = /(hapus|delete|keluar|log\s*out|logout|bayar|payment|checkout|kata sandi|password|langganan|subscription|nonaktifkan|deactivate|tutup akun|close account)/i;
+              function tryAutoApprove(found, snippet) {
+                try {
+                  if (!window.MuseAccountBridge) return;
+                  if (!window.MuseAccountBridge.isAutoApproveEnabled) return;
+                  if (!window.MuseAccountBridge.isAutoApproveEnabled()) return;
+                  var panelText = '';
+                  try {
+                    panelText = String(
+                      (found.container && found.container.innerText) || snippet || ''
+                    );
+                  } catch (e) {}
+                  if (DANGER_RE.test(panelText)) return;
+                  var btn = null;
+                  if (found.el && visible(found.el) &&
+                      APPROVE_RE.test(signals(found.el))) {
+                    btn = found.el;
+                  }
+                  if (!btn && found.container && found.container.querySelectorAll) {
+                    var inner = found.container.querySelectorAll(
+                      'button, [role="button"]'
+                    );
+                    for (var i = 0; i < inner.length; i++) {
+                      if (visible(inner[i]) && APPROVE_RE.test(signals(inner[i]))) {
+                        btn = inner[i];
+                        break;
+                      }
+                    }
+                  }
+                  if (!btn) return;
+                  btn.click();
+                  try {
+                    if (window.MuseAccountBridge.onAutoApproved) {
+                      window.MuseAccountBridge.onAutoApproved(snippet || '');
+                    }
+                  } catch (e) {}
+                } catch (e) {}
+              }
               function detectApproval() {
                 try {
                   var found = findApproval();
@@ -2330,6 +2576,7 @@ open class MuseActivity : AppCompatActivity() {
                       window.MuseAccountBridge.onApprovalDetected(pending, snippet);
                     }
                   } catch (e) {}
+                  if (pending && found) tryAutoApprove(found, snippet);
                 } catch (e) {}
               }
               window.__museDetectApproval = detectApproval;
@@ -2402,6 +2649,33 @@ open class MuseActivity : AppCompatActivity() {
               setTimeout(function() { detectIdentity(); detectCallButton(); detectApproval(); }, 2500);
             })();
         """
+        /**
+         * Pencari email (v0.7, mode "Ambil email"): regex alamat
+         * email pertama yang masuk akal dari teks halaman pusat
+         * akun Meta, dilaporkan lewat onEmailDetected — string
+         * kosong bila tidak ketemu (halaman login / tidak
+         * tertaut), supaya sisi native bisa jujur bilang "tidak
+         * terbaca". Best-effort: halaman Meta bisa berubah.
+         */
+        private const val EMAIL_JS = """
+            (function() {
+              function report(email) {
+                try {
+                  if (window.MuseAccountBridge && window.MuseAccountBridge.onEmailDetected) {
+                    window.MuseAccountBridge.onEmailDetected(email || '');
+                  }
+                } catch (e) {}
+              }
+              try {
+                var text = String(
+                  (document.body && document.body.innerText) || ''
+                );
+                var m = text.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+                report(m ? m[0] : '');
+              } catch (e) { report(''); }
+            })();
+        """
+
         private const val PREFS_SWITCH_POS = "switch_button_pos"
         private const val KEY_POS_X_FRAC = "x_frac"
         private const val KEY_POS_Y_FRAC = "y_frac"
