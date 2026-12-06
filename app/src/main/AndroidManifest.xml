@@ -167,6 +167,23 @@
             android:exported="false"
             android:permission="android.permission.BIND_REMOTEVIEWS" />
 
+        <!-- Widget fokus 1 akun (v0.13): opsi widget KEDUA di
+             pemilih widget — akun terakhir beraktivitas chat,
+             lengkap dengan status dan cuplikan chat terakhir.
+             Widget daftar semua akun di atas tetap seperti
+             semula; user memilih sendiri mau pasang yang mana. -->
+        <receiver
+            android:name=".EkaFocusWidgetProvider"
+            android:exported="false"
+            android:label="Eka Corp — Chat Terakhir">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/eka_focus_widget_info" />
+        </receiver>
+
     </application>
 
 </manifest>
