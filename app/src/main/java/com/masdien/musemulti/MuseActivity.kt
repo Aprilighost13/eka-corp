@@ -1445,43 +1445,116 @@ open class MuseActivity : AppCompatActivity() {
         return name
     }
 
+    /**
+     * Menu ganti akun (v0.9): panel kustom (bukan PopupMenu
+     * bawaan, yang cuma bisa teks) — tiap akun tampil dengan
+     * FOTO + nama + jabatan, sama seperti pill-nya. Akun yang
+     * sedang dibuka diberi tanda ✓. Di bawah daftar ada
+     * "Menu utama" dan "＋ Tambah akun".
+     */
     private fun showSwitchMenu() {
-        val popup = PopupMenu(this, switchButton)
         val accounts = AccountStore.load(this)
         val currentSlotId =
             AccountRegistry.slots.firstOrNull { it.activity == this::class.java }?.id
-        accounts.forEachIndexed { index, (slotId, name) ->
-            val label = if (slotId == currentSlotId) "✓ $name" else name
-            popup.menu.add(Menu.NONE, index, Menu.NONE, label)
+
+        val popup = android.widget.PopupWindow(this)
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.rgb(0x1B, 0x26, 0x24))
+                cornerRadius = dp(14).toFloat()
+            }
         }
-        popup.menu.add(Menu.NONE, MENU_MAIN, Menu.NONE, "Menu utama")
-        popup.menu.add(Menu.NONE, MENU_ADD, Menu.NONE, "＋ Tambah akun")
-        popup.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
-                MENU_MAIN, MENU_ADD -> {
-                    // "Tambah akun" adanya di menu utama — buka menu utama,
-                    // tombolnya ada di sana.
-                    startActivity(
-                        Intent(this, MainActivity::class.java).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                        },
-                    )
-                    true
-                }
-                else -> {
-                    val (slotId, _) = accounts[item.itemId]
-                    val slot = AccountRegistry.slotById(slotId)
-                        ?: return@setOnMenuItemClickListener false
+
+        fun addRow(
+            slotId: String?,
+            name: String,
+            role: String,
+            current: Boolean,
+            onClick: () -> Unit,
+        ) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                isClickable = true
+                setOnClickListener { onClick() }
+            }
+            if (slotId != null) {
+                row.addView(ImageView(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+                        marginEnd = dp(10)
+                    }
+                    setImageBitmap(pillAvatarBitmap(slotId, name))
+                })
+            }
+            val texts = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            texts.addView(TextView(this).apply {
+                text = if (current) "✓ $name" else name
+                textSize = 14f
+                if (current) setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                maxLines = 1
+            })
+            if (role.isNotEmpty()) {
+                texts.addView(TextView(this).apply {
+                    text = role
+                    textSize = 11f
+                    setTextColor(Color.rgb(200, 215, 205))
+                    maxLines = 1
+                })
+            }
+            row.addView(texts)
+            panel.addView(row)
+        }
+
+        accounts.forEach { (slotId, name) ->
+            addRow(
+                slotId,
+                name,
+                AccountRoleStore.get(this, slotId),
+                slotId == currentSlotId,
+            ) {
+                popup.dismiss()
+                val slot = AccountRegistry.slotById(slotId)
+                if (slot != null) {
                     startActivity(
                         Intent(this, slot.activity).apply {
                             addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
                         },
                     )
-                    true
                 }
             }
         }
-        popup.show()
+        val goMain = {
+            popup.dismiss()
+            startActivity(
+                Intent(this, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                },
+            )
+        }
+        addRow(null, "Menu utama", "", false) { goMain() }
+        // "Tambah akun" adanya di menu utama — tombolnya di sana.
+        addRow(null, "＋ Tambah akun", "", false) { goMain() }
+
+        popup.contentView = android.widget.ScrollView(this).apply { addView(panel) }
+        popup.width = dp(280)
+        popup.height = if (accounts.size > 7) {
+            (resources.displayMetrics.heightPixels * 0.6).toInt()
+        } else {
+            android.view.WindowManager.LayoutParams.WRAP_CONTENT
+        }
+        popup.isOutsideTouchable = true
+        popup.isFocusable = true
+        popup.elevation = dp(8).toFloat()
+        popup.setBackgroundDrawable(
+            android.graphics.drawable.ColorDrawable(Color.TRANSPARENT),
+        )
+        popup.showAsDropDown(switchButton, 0, dp(6))
     }
 
     companion object {

@@ -14,6 +14,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.view.View
 import android.widget.RemoteViews
 import android.widget.RemoteViewsService
 import java.io.File
@@ -77,6 +78,12 @@ private class EkaWidgetFactory(
         val role: String,
         val unread: Int,
         val activity: Class<out MuseActivity>,
+        /** Sisa token terakhir terbaca (v0.9, cermin dashboard);
+         * -1 = belum pernah terbaca → bar token disembunyikan. */
+        val tokenPct: Int,
+        val tokenReset: String,
+        val repliesToday: Int,
+        val lastOpenedAt: Long,
     )
 
     private var rows: List<Row> = emptyList()
@@ -95,13 +102,19 @@ private class EkaWidgetFactory(
         rows = AccountStore.load(context)
             .mapNotNull { (slotId, name) ->
                 val slot = AccountRegistry.slotById(slotId) ?: return@mapNotNull null
+                val stats = DashboardStore.getStats(context, slotId)
+                val token = DashboardStore.getToken(context, slotId)
                 Row(
                     slotId = slotId,
                     name = name,
                     role = AccountRoleStore.get(context, slotId),
-                    unread = DashboardStore.getStats(context, slotId).unread,
+                    unread = stats.unread,
                     activity = slot.activity,
-                ) to DashboardStore.getStats(context, slotId)
+                    tokenPct = token.remainingPct,
+                    tokenReset = token.resetText,
+                    repliesToday = stats.repliesToday,
+                    lastOpenedAt = stats.lastOpenedAt,
+                ) to stats
             }
             .sortedWith(
                 compareByDescending<Pair<Row, DashboardStore.Stats>> {
@@ -129,12 +142,53 @@ private class EkaWidgetFactory(
             R.id.widget_unread,
             if (row.unread > 0) "● ${row.unread}" else "",
         )
+        // Bar sisa token (v0.9): nilai sinkron terakhir, sama
+        // seperti kartu dashboard. Belum terbaca → bar disembunyikan.
+        if (row.tokenPct >= 0) {
+            views.setViewVisibility(R.id.widget_token_row, View.VISIBLE)
+            views.setProgressBar(R.id.widget_token_bar, 100, row.tokenPct, false)
+            views.setTextViewText(R.id.widget_token_pct, "${row.tokenPct}% sisa")
+            views.setTextColor(
+                R.id.widget_token_pct,
+                when {
+                    row.tokenPct > 50 -> Color.rgb(0x63, 0xE0, 0x8F)
+                    row.tokenPct >= 20 -> Color.rgb(0xE0, 0x8A, 0x3B)
+                    else -> Color.rgb(0xE0, 0x5A, 0x4F)
+                },
+            )
+        } else {
+            views.setViewVisibility(R.id.widget_token_row, View.GONE)
+        }
+        // Baris aktivitas: reset token • balasan hari ini •
+        // terakhir dibuka — ringkasan "chat terakhir" versi
+        // data yang memang tersimpan (cuplikan isi chat tidak
+        // disimpan aplikasi).
+        val meta = buildList {
+            if (row.tokenReset.isNotEmpty()) add(row.tokenReset)
+            if (row.repliesToday > 0) add("${row.repliesToday} balasan hari ini")
+            val opened = relativeOpenedText(row.lastOpenedAt)
+            if (opened.isNotEmpty()) add(opened)
+        }.joinToString(" • ")
+        views.setTextViewText(R.id.widget_meta, meta)
         val fillIn = Intent(EkaWidgetProvider.OPEN_ACTION).apply {
             component = ComponentName(context, row.activity)
             addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
         }
         views.setOnClickFillInIntent(R.id.widget_root, fillIn)
         return views
+    }
+
+    /** "dibuka 2 jam lalu" dst. dari lastOpenedAt; "" bila
+     * akun belum pernah dibuka. */
+    private fun relativeOpenedText(ts: Long): String {
+        if (ts <= 0) return ""
+        val mins = (System.currentTimeMillis() - ts) / 60000
+        return when {
+            mins < 1 -> "baru saja dibuka"
+            mins < 60 -> "dibuka $mins mnt lalu"
+            mins < 60 * 24 -> "dibuka ${mins / 60} jam lalu"
+            else -> "dibuka ${mins / (60 * 24)} hari lalu"
+        }
     }
 
     override fun getLoadingView(): RemoteViews? = null
