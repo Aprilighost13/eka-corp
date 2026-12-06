@@ -39,13 +39,20 @@ class EkaWidgetProvider : AppWidgetProvider() {
     ) {
         for (id in appWidgetIds) {
             val views = RemoteViews(context.packageName, R.layout.widget_eka)
-            val serviceIntent = Intent(context, EkaWidgetService::class.java)
+            val serviceIntent = Intent(context, EkaWidgetService::class.java).apply {
+                // Data unik per instance widget supaya tiap widget
+                // dapat factory-nya sendiri.
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+                data = android.net.Uri.parse("eka://widget/$id")
+            }
             views.setRemoteAdapter(R.id.widget_list, serviceIntent)
             views.setEmptyView(R.id.widget_list, R.id.widget_empty)
-            // Template klik item: kelas activity tujuan diisi
-            // per item oleh factory (tiap akun activity-nya
-            // sendiri), jadi template ini sengaja tanpa target.
-            val template = Intent(OPEN_ACTION)
+            // Template klik item (v0.10): HARUS eksplisit ke
+            // WidgetTapActivity — template implisit + FLAG_MUTABLE
+            // ditolak Android 14+ (widget v0.8/v0.9 gagal jalan
+            // karena ini). Factory hanya mengisi extra slotId per
+            // item; WidgetTapActivity yang meneruskan ke sesi akun.
+            val template = Intent(context, WidgetTapActivity::class.java)
             val pending = PendingIntent.getActivity(
                 context,
                 0,
@@ -170,9 +177,10 @@ private class EkaWidgetFactory(
             if (opened.isNotEmpty()) add(opened)
         }.joinToString(" • ")
         views.setTextViewText(R.id.widget_meta, meta)
-        val fillIn = Intent(EkaWidgetProvider.OPEN_ACTION).apply {
-            component = ComponentName(context, row.activity)
-            addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+        // Isian per item (v0.10): hanya extra slotId — komponen
+        // tujuan sudah dikunci template ke WidgetTapActivity.
+        val fillIn = Intent().apply {
+            putExtra(WidgetTapActivity.EXTRA_SLOT, row.slotId)
         }
         views.setOnClickFillInIntent(R.id.widget_root, fillIn)
         return views

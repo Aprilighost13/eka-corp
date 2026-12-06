@@ -1460,7 +1460,7 @@ open class MuseActivity : AppCompatActivity() {
         val popup = android.widget.PopupWindow(this)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setPadding(dp(6), dp(6), dp(6), dp(6))
             background = android.graphics.drawable.GradientDrawable().apply {
                 setColor(Color.rgb(0x1B, 0x26, 0x24))
                 cornerRadius = dp(14).toFloat()
@@ -1477,14 +1477,14 @@ open class MuseActivity : AppCompatActivity() {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(10), dp(8), dp(10), dp(8))
+                setPadding(dp(8), dp(5), dp(8), dp(5))
                 isClickable = true
                 setOnClickListener { onClick() }
             }
             if (slotId != null) {
                 row.addView(ImageView(this).apply {
-                    layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
-                        marginEnd = dp(10)
+                    layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply {
+                        marginEnd = dp(8)
                     }
                     setImageBitmap(pillAvatarBitmap(slotId, name))
                 })
@@ -1494,7 +1494,7 @@ open class MuseActivity : AppCompatActivity() {
             }
             texts.addView(TextView(this).apply {
                 text = if (current) "✓ $name" else name
-                textSize = 14f
+                textSize = 13f
                 if (current) setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.WHITE)
                 maxLines = 1
@@ -1502,7 +1502,7 @@ open class MuseActivity : AppCompatActivity() {
             if (role.isNotEmpty()) {
                 texts.addView(TextView(this).apply {
                     text = role
-                    textSize = 11f
+                    textSize = 10f
                     setTextColor(Color.rgb(200, 215, 205))
                     maxLines = 1
                 })
@@ -1542,9 +1542,12 @@ open class MuseActivity : AppCompatActivity() {
         addRow(null, "＋ Tambah akun", "", false) { goMain() }
 
         popup.contentView = android.widget.ScrollView(this).apply { addView(panel) }
-        popup.width = dp(280)
-        popup.height = if (accounts.size > 7) {
-            (resources.displayMetrics.heightPixels * 0.6).toInt()
+        // Ukuran ramping (v0.10): panel v0.9 dinilai Pak Bos
+        // terlalu besar — lebar dipangkas dan tinggi dibatasi
+        // separuh layar, sisanya bisa digeser.
+        popup.width = dp(228)
+        popup.height = if (accounts.size > 6) {
+            (resources.displayMetrics.heightPixels * 0.5).toInt()
         } else {
             android.view.WindowManager.LayoutParams.WRAP_CONTENT
         }
