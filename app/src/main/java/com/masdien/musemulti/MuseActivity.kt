@@ -1083,7 +1083,14 @@ open class MuseActivity : AppCompatActivity() {
     private inner class NotifyBridge {
         @JavascriptInterface
         fun onReplyStarted() {
-            // Sinyal deteksi saja; tidak ada aksi (dulu Toast diagnostik v0.18-debug, dihapus di v0.19).
+            // v0.13: catat status "sedang menjawab" untuk widget
+            // fokus (dulu sinyal ini tidak diapa-apakan).
+            val slotId =
+                AccountRegistry.slots.firstOrNull {
+                    it.activity == this@MuseActivity::class.java
+                }?.id ?: return
+            DashboardStore.setGenerating(this@MuseActivity, slotId, true)
+            EkaWidget.notifyWidgetsChanged(this@MuseActivity)
         }
 
         @JavascriptInterface
@@ -1097,6 +1104,11 @@ open class MuseActivity : AppCompatActivity() {
             // dihitung walau sedang dibuka; "belum dibaca" cuma naik
             // kalau user tidak sedang melihat sesi ini.
             DashboardStore.recordReply(this@MuseActivity, slotId, markUnread = !fg)
+            // v0.13: simpan cuplikan + akhiri status menjawab
+            // untuk widget fokus, lalu segarkan widget.
+            DashboardStore.saveLastReply(this@MuseActivity, slotId, snippet)
+            DashboardStore.setGenerating(this@MuseActivity, slotId, false)
+            EkaWidget.notifyWidgetsChanged(this@MuseActivity)
             BadgeHelper.syncBadge(this@MuseActivity)
             if (fg) return
             // Akun yang dibisukan tetap menghitung statistik tapi
@@ -1269,6 +1281,8 @@ open class MuseActivity : AppCompatActivity() {
                     it.activity == this@MuseActivity::class.java
                 }?.id ?: return
             ApprovalStore.setPending(this@MuseActivity, slotId, pending)
+            // Widget fokus (v0.13) menampilkan status persetujuan.
+            EkaWidget.notifyWidgetsChanged(this@MuseActivity)
             val slotIndex =
                 AccountRegistry.slots.indexOfFirst {
                     it.activity == this@MuseActivity::class.java

@@ -182,6 +182,52 @@ object DashboardStore {
             .edit().putString("token_$slotId", raw).apply()
     }
 
+    // ---- Chat terakhir + status menjawab (v0.13, untuk widget
+    // fokus 1 akun) ----
+    // "lastreply_<slotId>" = "atMs|snippet" — cuplikan balasan
+    // terakhir yang selesai, dari onReplyFinished. Sebelumnya
+    // cuplikan ini hanya hidup di notifikasi lalu hilang; kini
+    // disimpan supaya widget bisa menampilkannya.
+    // "gen_<slotId>" = "startedAtMs" selama Muse terdeteksi
+    // sedang menjawab (dari onReplyStarted), dihapus saat
+    // selesai. Pembaca wajib memeriksa kesegarannya: proses
+    // sesi bisa mati di tengah menjawab dan status ini basi.
+
+    fun saveLastReply(context: Context, slotId: String, snippet: String) {
+        val clean = snippet.replace("|", " ").replace("\n", " ").trim().take(140)
+        val raw = "${System.currentTimeMillis()}|$clean"
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString("lastreply_$slotId", raw).apply()
+    }
+
+    /** (waktu selesai, cuplikan) balasan terakhir; null bila belum ada. */
+    fun getLastReply(context: Context, slotId: String): Pair<Long, String>? {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString("lastreply_$slotId", null) ?: return null
+        val sep = raw.indexOf('|')
+        if (sep < 0) return null
+        val at = raw.substring(0, sep).toLongOrNull() ?: return null
+        return at to raw.substring(sep + 1)
+    }
+
+    fun setGenerating(context: Context, slotId: String, generating: Boolean) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (generating) {
+            prefs.edit()
+                .putString("gen_$slotId", System.currentTimeMillis().toString())
+                .apply()
+        } else {
+            prefs.edit().remove("gen_$slotId").apply()
+        }
+    }
+
+    /** Waktu mulai menjawab yang tercatat; 0 bila tidak sedang menjawab. */
+    fun getGeneratingSince(context: Context, slotId: String): Long {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString("gen_$slotId", null) ?: return 0L
+        return raw.toLongOrNull() ?: 0L
+    }
+
     fun clearSlot(context: Context, slotId: String) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().remove("stat_$slotId").remove("token_$slotId")

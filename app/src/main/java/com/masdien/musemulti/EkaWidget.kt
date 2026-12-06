@@ -266,10 +266,164 @@ object EkaWidget {
             if (ids.isNotEmpty()) {
                 manager.notifyAppWidgetViewDataChanged(ids, R.id.widget_list)
             }
+            // Widget fokus (v0.13) dirender statis: gambar ulang
+            // penuh tiap ada perubahan.
+            val focusIds = manager.getAppWidgetIds(
+                ComponentName(context, EkaFocusWidgetProvider::class.java),
+            )
+            if (focusIds.isNotEmpty()) {
+                val views = buildFocusWidgetViews(context)
+                for (id in focusIds) manager.updateAppWidget(id, views)
+            }
         } catch (_: Exception) {
             // Widget tidak terpasang / launcher tidak mendukung:
             // abaikan, dashboard tidak boleh terganggu.
         }
+    }
+}
+
+/**
+ * Widget fokus (v0.13): opsi widget KEDUA — khusus SATU akun
+ * dengan aktivitas chat paling baru. Isinya: foto besar,
+ * nama, jabatan, sisa token, status (⏳ minta persetujuan /
+ * 💭 sedang menjawab / ✓ selesai menjawab + waktunya), dan
+ * cuplikan chat terakhirnya. Ketuk untuk membuka akun itu.
+ *
+ * Dirender statis (bukan daftar koleksi): satu kartu utuh,
+ * jadi foto, nama, status, dan tujuan kliknya tidak bisa
+ * tertukar. Akun yang ditampilkan dipilih dari aktivitas
+ * paling baru (balasan terakhir selesai, atau terakhir dibuka
+ * bila belum ada balasan tercatat).
+ *
+ * Batas Android: foto widget selalu gambar DIAM — RemoteViews
+ * tidak bisa memutar animasi, jadi foto profil yang bergerak
+ * pun tampil diam di widget.
+ */
+class EkaFocusWidgetProvider : AppWidgetProvider() {
+
+    override fun onUpdate(
+        context: Context,
+        appWidgetManager: AppWidgetManager,
+        appWidgetIds: IntArray,
+    ) {
+        for (id in appWidgetIds) {
+            appWidgetManager.updateAppWidget(id, buildFocusWidgetViews(context))
+        }
+    }
+}
+
+/** Render widget fokus untuk akun terakhir beraktivitas. */
+private fun buildFocusWidgetViews(context: Context): RemoteViews {
+    val views = RemoteViews(context.packageName, R.layout.widget_eka_focus)
+    data class FocusData(
+        val slotId: String,
+        val name: String,
+        val role: String,
+        val unread: Int,
+        val tokenPct: Int,
+        val lastOpenedAt: Long,
+        val lastReplyAt: Long,
+        val snippet: String,
+        val generatingSince: Long,
+        val approvalPending: Boolean,
+        val slotIndex: Int,
+    )
+    val acc = AccountStore.load(context)
+        .mapNotNull { (slotId, name) ->
+            val slot = AccountRegistry.slotById(slotId) ?: return@mapNotNull null
+            val stats = DashboardStore.getStats(context, slotId)
+            val lastReply = DashboardStore.getLastReply(context, slotId)
+            FocusData(
+                slotId = slotId,
+                name = name,
+                role = AccountRoleStore.get(context, slotId),
+                unread = stats.unread,
+                tokenPct = DashboardStore.getToken(context, slotId).remainingPct,
+                lastOpenedAt = stats.lastOpenedAt,
+                lastReplyAt = lastReply?.first ?: 0L,
+                snippet = lastReply?.second ?: "",
+                generatingSince = DashboardStore.getGeneratingSince(context, slotId),
+                approvalPending = ApprovalStore.isPending(context, slotId),
+                slotIndex = AccountRegistry.slots.indexOf(slot),
+            )
+        }
+        .maxByOrNull { maxOf(it.lastReplyAt, it.lastOpenedAt) }
+    if (acc == null) {
+        views.setTextViewText(R.id.focus_name, "Eka Corp")
+        views.setTextViewText(R.id.focus_role, "")
+        views.setTextViewText(R.id.focus_status, "Belum ada akun")
+        views.setTextViewText(R.id.focus_snippet, "")
+        return views
+    }
+    views.setImageViewBitmap(
+        R.id.focus_avatar,
+        widgetAvatarBitmap(context, acc.slotId, acc.name),
+    )
+    views.setTextViewText(R.id.focus_name, acc.name)
+    val sub = buildList {
+        if (acc.role.isNotEmpty()) add(acc.role)
+        if (acc.tokenPct >= 0) add("Token ${acc.tokenPct}% sisa")
+        if (acc.unread > 0) add("${acc.unread} belum dibaca")
+    }.joinToString(" • ")
+    views.setTextViewText(R.id.focus_role, sub)
+    val now = System.currentTimeMillis()
+    val generatingFresh = acc.generatingSince > 0 &&
+        now - acc.generatingSince <= 10 * 60 * 1000L
+    val status: String
+    val statusColor: Int
+    when {
+        acc.approvalPending -> {
+            status = "⏳ Minta persetujuan — ketuk untuk meninjau"
+            statusColor = Color.rgb(0xE0, 0x8A, 0x3B)
+        }
+        generatingFresh -> {
+            status = "💭 Sedang menjawab…"
+            statusColor = Color.rgb(0x63, 0xE0, 0x8F)
+        }
+        acc.lastReplyAt > 0 -> {
+            status = "✓ Selesai menjawab • ${focusRelativeText(acc.lastReplyAt)}"
+            statusColor = Color.rgb(0x8F, 0xA8, 0x9A)
+        }
+        acc.lastOpenedAt > 0 -> {
+            status = "Terakhir dibuka ${focusRelativeText(acc.lastOpenedAt)}"
+            statusColor = Color.rgb(0x8F, 0xA8, 0x9A)
+        }
+        else -> {
+            status = "Belum ada aktivitas"
+            statusColor = Color.rgb(0x8F, 0xA8, 0x9A)
+        }
+    }
+    views.setTextViewText(R.id.focus_status, status)
+    views.setTextColor(R.id.focus_status, statusColor)
+    views.setTextViewText(
+        R.id.focus_snippet,
+        if (acc.snippet.isNotEmpty()) "“${acc.snippet}”" else "",
+    )
+    // PendingIntent khusus widget fokus (requestCode 1000+slot
+    // supaya tidak menimpa PendingIntent widget daftar —
+    // kesetaraan PendingIntent mengabaikan extra).
+    val tapIntent = Intent(context, WidgetTapActivity::class.java).apply {
+        putExtra(WidgetTapActivity.EXTRA_SLOT, acc.slotId)
+    }
+    val tapPending = PendingIntent.getActivity(
+        context,
+        1000 + acc.slotIndex,
+        tapIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+    views.setOnClickPendingIntent(R.id.focus_root, tapPending)
+    return views
+}
+
+/** "baru saja", "5 mnt lalu", "2 jam lalu", "3 hari lalu". */
+private fun focusRelativeText(ts: Long): String {
+    if (ts <= 0) return ""
+    val mins = (System.currentTimeMillis() - ts) / 60000
+    return when {
+        mins < 1 -> "baru saja"
+        mins < 60 -> "$mins mnt lalu"
+        mins < 60 * 24 -> "${mins / 60} jam lalu"
+        else -> "${mins / (60 * 24)} hari lalu"
     }
 }
 
