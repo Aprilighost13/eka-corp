@@ -694,6 +694,9 @@ class MainActivity : AppCompatActivity() {
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     private fun refresh() {
+        // Widget layar utama (v0.8) ikut disegarkan tiap
+        // dashboard digambar ulang.
+        EkaWidget.notifyWidgetsChanged(this)
         listLayout.removeAllViews()
         val pad = dp(20)
         listLayout.setPadding(pad, dp(32), pad, pad)
@@ -770,7 +773,17 @@ class MainActivity : AppCompatActivity() {
         // lihat showSettingsDialog(). Statusnya kini berupa
         // toggle + teks status di dalam modal.)
 
-        val accounts = AccountStore.load(this)
+        // Urutan tampil (v0.8): yang paling sering dibuka di
+        // atas; seri dipecahkan oleh yang terakhir dibuka.
+        // Urutan simpanan AccountStore sendiri tidak diubah —
+        // ini murni urutan gambar di dashboard & widget.
+        val accounts = AccountStore.load(this).sortedWith(
+            compareByDescending<Pair<String, String>> {
+                DashboardStore.getStats(this, it.first).openCount
+            }.thenByDescending {
+                DashboardStore.getStats(this, it.first).lastOpenedAt
+            },
+        )
 
         // Ringkasan dashboard (v0.23): 4 tile statistik berjajar —
         // angka besar tebal + label kecil. Menggantikan 1 baris teks

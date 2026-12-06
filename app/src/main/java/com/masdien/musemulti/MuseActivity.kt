@@ -7,7 +7,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BitmapShader
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
@@ -30,7 +36,10 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.PopupMenu
+import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -73,7 +82,10 @@ import kotlin.math.abs
 open class MuseActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
-    private lateinit var switchButton: Button
+    private lateinit var switchButton: LinearLayout
+    private lateinit var switchAvatar: ImageView
+    private lateinit var switchNameLabel: TextView
+    private lateinit var switchRoleLabel: TextView
     private lateinit var rootLayout: FrameLayout
 
     /** Status drag tombol switch (dipakai OnTouchListener). */
@@ -370,27 +382,50 @@ open class MuseActivity : AppCompatActivity() {
             )
         }
 
-        // Tombol switch akun: pill gelap di pojok kanan atas,
-        // menampilkan nama akun yang sedang dibuka.
-        val currentName = AccountStore.load(this)
-            .firstOrNull { (slotId, _) ->
-                AccountRegistry.slotById(slotId)?.activity == this::class.java
-            }?.second ?: "Akun"
-        switchButton = Button(this).apply {
-            text = "$currentName ▾"
-            isAllCaps = false
+        // Pill switch akun: pill gelap melayang di pojok kanan
+        // atas. Sejak v0.8 isinya foto akun + nama + jabatan
+        // (sebelumnya hanya nama), supaya akun yang sedang
+        // dibuka dikenali sekilas. Tap = buka menu; geser =
+        // pindah posisi — OnTouchListener yang membedakan tap
+        // vs drag (lihat onSwitchButtonTouch).
+        switchButton = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = ContextCompat.getDrawable(context, R.drawable.bg_switch_button)
+            setPadding(dp(10), dp(6), dp(14), dp(6))
+            elevation = dp(6).toFloat()
+            alpha = 0.95f
+            setOnTouchListener { v, event -> onSwitchButtonTouch(v, event) }
+        }
+        switchAvatar = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
+                marginEnd = dp(8)
+            }
+        }
+        switchButton.addView(switchAvatar)
+        val switchTexts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        switchNameLabel = TextView(this).apply {
             textSize = 14f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
-            background = ContextCompat.getDrawable(context, R.drawable.bg_switch_button)
-            setPadding(dp(18), dp(10), dp(18), dp(10))
-            elevation = dp(6).toFloat()
-            alpha = 0.95f
-            // Tap = buka menu; geser = pindah posisi tombol. Klik
-            // biasa tidak dipakai — OnTouchListener yang membedakan
-            // tap vs drag (lihat onSwitchButtonTouch).
-            setOnTouchListener { v, event -> onSwitchButtonTouch(v, event) }
+            maxLines = 1
         }
+        switchRoleLabel = TextView(this).apply {
+            textSize = 11f
+            setTextColor(Color.rgb(200, 215, 205))
+            maxLines = 1
+        }
+        switchTexts.addView(switchNameLabel)
+        switchTexts.addView(switchRoleLabel)
+        switchButton.addView(switchTexts)
+        switchButton.addView(TextView(this).apply {
+            text = " ▾"
+            textSize = 14f
+            setTextColor(Color.WHITE)
+        })
+        refreshSwitchPill()
 
         rootLayout = FrameLayout(this).apply {
             addView(
@@ -414,6 +449,77 @@ open class MuseActivity : AppCompatActivity() {
         // Tempelkan posisi tombol yang terakhir disimpan (kalau ada);
         // kalau belum pernah digeser, tetap di pojok kanan atas.
         rootLayout.post { restoreSwitchButtonPosition() }
+    }
+
+    /** Segarkan isi pill switch (v0.8): foto, nama, dan jabatan
+     * akun ini — dipanggil saat pill dibuat dan tiap sesi
+     * kembali ke foreground (nama/jabatan/foto bisa berubah
+     * dari dashboard selagi sesi terbuka). */
+    private fun refreshSwitchPill() {
+        if (!::switchButton.isInitialized) return
+        val slotId = mySlotId()
+        val name = AccountStore.load(this)
+            .firstOrNull { (id, _) -> id == slotId }?.second ?: "Akun"
+        switchNameLabel.text = name
+        val role = slotId?.let { AccountRoleStore.get(this, it) } ?: ""
+        switchRoleLabel.text = role
+        switchRoleLabel.visibility = if (role.isEmpty()) View.GONE else View.VISIBLE
+        switchAvatar.setImageBitmap(pillAvatarBitmap(slotId, name))
+    }
+
+    /** Bitmap bulat untuk pill: foto akun bila ada; selain itu
+     * huruf pertama nama di atas lingkaran warna aksen. */
+    private fun pillAvatarBitmap(slotId: String?, name: String): Bitmap {
+        val size = dp(34)
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val photoFile = slotId?.let {
+            File(File(filesDir, "account_photos"), "$it.jpg")
+        }
+        val photoBmp = if (photoFile != null && photoFile.exists()) {
+            try {
+                BitmapFactory.decodeFile(photoFile.absolutePath)
+            } catch (_: Exception) {
+                null
+            }
+        } else {
+            null
+        }
+        if (photoBmp != null) {
+            val shader = BitmapShader(
+                photoBmp,
+                Shader.TileMode.CLAMP,
+                Shader.TileMode.CLAMP,
+            )
+            val scale = maxOf(
+                size.toFloat() / photoBmp.width,
+                size.toFloat() / photoBmp.height,
+            )
+            val matrix = android.graphics.Matrix().apply {
+                setScale(scale, scale)
+                postTranslate(
+                    (size - photoBmp.width * scale) / 2f,
+                    (size - photoBmp.height * scale) / 2f,
+                )
+            }
+            shader.setLocalMatrix(matrix)
+            paint.shader = shader
+            canvas.drawCircle(size / 2f, size / 2f, size / 2f, paint)
+        } else {
+            paint.color = ContextCompat.getColor(this, R.color.accent)
+            canvas.drawCircle(size / 2f, size / 2f, size / 2f, paint)
+            val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                textSize = size * 0.5f
+                typeface = Typeface.DEFAULT_BOLD
+                textAlign = Paint.Align.CENTER
+            }
+            val letter = name.trim().firstOrNull()?.toString()?.uppercase() ?: "?"
+            val baseline = size / 2f - (tp.descent() + tp.ascent()) / 2f
+            canvas.drawText(letter, size / 2f, baseline, tp)
+        }
+        return bmp
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -516,15 +622,9 @@ open class MuseActivity : AppCompatActivity() {
         // di dashboard, menu pill, ketuk notifikasi).
         mySlotId?.let { DashboardStore.markOpened(this, it) }
         BadgeHelper.syncBadge(this)
-        // Nama akun bisa berubah (rename manual) — segarkan
-        // label tombol switch setiap kali sesi ini dibuka lagi.
-        if (::switchButton.isInitialized) {
-            val currentName = AccountStore.load(this)
-                .firstOrNull { (slotId, _) ->
-                    AccountRegistry.slotById(slotId)?.activity == this::class.java
-                }?.second ?: "Akun"
-            switchButton.text = "$currentName ▾"
-        }
+        // Nama/jabatan/foto akun bisa berubah dari dashboard —
+        // segarkan pill switch setiap kali sesi dibuka lagi.
+        refreshSwitchPill()
     }
 
     /** Mulai satu permintaan "Cek token" (v0.25, alur v0.28):

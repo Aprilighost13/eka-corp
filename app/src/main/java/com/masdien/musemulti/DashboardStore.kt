@@ -45,6 +45,11 @@ object DashboardStore {
         val loggedIn: Boolean = true,
         /** Indeks warna akun (0..4), -1 = otomatis dari slot. */
         val colorIndex: Int = -1,
+        /** Berapa kali akun pernah dibuka (v0.8): dasar urutan
+         * dashboard & widget "paling sering dibuka". Field ke-8
+         * di string simpanan — data lama tanpa field ini terbaca
+         * sebagai 0. */
+        val openCount: Int = 0,
     )
 
     private fun todayString(): String =
@@ -54,7 +59,7 @@ object DashboardStore {
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString("stat_$slotId", null) ?: return Stats()
         val parts = raw.split("|")
-        if (parts.size != 7) return Stats()
+        if (parts.size < 7) return Stats()
         val today = todayString()
         val date = parts[2]
         val repliesToday = if (date == today) parts[1].toIntOrNull() ?: 0 else 0
@@ -66,6 +71,7 @@ object DashboardStore {
             muted = parts[4] == "1",
             loggedIn = parts[5] != "0",
             colorIndex = parts[6].toIntOrNull() ?: -1,
+            openCount = parts.getOrNull(7)?.toIntOrNull() ?: 0,
         )
         // Rollover tanggal: balasan kemarin tidak lagi dihitung hari ini.
         if (date != today) saveStats(context, slotId, stats.copy(date = today))
@@ -81,6 +87,7 @@ object DashboardStore {
             if (s.muted) "1" else "0",
             if (s.loggedIn) "1" else "0",
             s.colorIndex.toString(),
+            s.openCount.toString(),
         ).joinToString("|")
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putString("stat_$slotId", raw).apply()
@@ -103,10 +110,18 @@ object DashboardStore {
         )
     }
 
-    /** Akun dibuka: tandai sudah dibaca + catat waktu dibuka. */
+    /** Akun dibuka: tandai sudah dibaca + catat waktu dibuka +
+     * naikkan hitungan buka (v0.8, dasar urutan sering dibuka). */
     fun markOpened(context: Context, slotId: String) {
         val s = getStats(context, slotId)
-        saveStats(context, slotId, s.copy(unread = 0, lastOpenedAt = System.currentTimeMillis()))
+        saveStats(
+            context, slotId,
+            s.copy(
+                unread = 0,
+                lastOpenedAt = System.currentTimeMillis(),
+                openCount = s.openCount + 1,
+            ),
+        )
     }
 
     fun setLoggedIn(context: Context, slotId: String, loggedIn: Boolean) {
