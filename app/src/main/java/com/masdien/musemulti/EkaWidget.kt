@@ -93,7 +93,18 @@ private class EkaWidgetFactory(
         val lastOpenedAt: Long,
     )
 
+    // Snapshot data baris (v0.12): diganti UTUH secara atomik
+    // oleh reload() — getViewAt tidak pernah membaca daftar
+    // yang sedang berubah di tengah jalan.
+    @Volatile
     private var rows: List<Row> = emptyList()
+    private val reloadLock = Any()
+
+    // Cache bitmap avatar per akun (kunci: slotId + nama +
+    // waktu ubah file foto) — decode foto besar berulang kali
+    // di getViewAt membuat launcher lama menampilkan baris
+    // daur-ulang milik akun lain.
+    private val avatarCache = HashMap<String, Pair<Long, Bitmap>>()
 
     override fun onCreate() = reload()
 
@@ -101,12 +112,13 @@ private class EkaWidgetFactory(
 
     override fun onDestroy() {
         rows = emptyList()
+        avatarCache.clear()
     }
 
     /** Baca ulang akun + urutkan paling sering dibuka —
      * cerminan urutan dashboard (MainActivity.refresh). */
     private fun reload() {
-        rows = AccountStore.load(context)
+        val newRows = AccountStore.load(context)
             .mapNotNull { (slotId, name) ->
                 val slot = AccountRegistry.slotById(slotId) ?: return@mapNotNull null
                 val stats = DashboardStore.getStats(context, slotId)
@@ -129,22 +141,46 @@ private class EkaWidgetFactory(
                 }.thenByDescending { it.second.lastOpenedAt },
             )
             .map { it.first }
+        synchronized(reloadLock) { rows = newRows }
     }
 
     override fun getCount(): Int = rows.size
 
+    /** Avatar baris ini, dari cache bila foto & nama tidak
+     * berubah sejak terakhir dibuat. */
+    private fun avatarFor(row: Row): Bitmap {
+        val photoFile = File(
+            File(context.filesDir, "account_photos"),
+            "${row.slotId}.jpg",
+        )
+        val mtime = if (photoFile.exists()) photoFile.lastModified() else 0L
+        val key = "${row.slotId}|${row.name}"
+        val cached = avatarCache[key]
+        if (cached != null && cached.first == mtime) return cached.second
+        val bmp = widgetAvatarBitmap(context, row.slotId, row.name)
+        avatarCache[key] = mtime to bmp
+        return bmp
+    }
+
     override fun getViewAt(position: Int): RemoteViews {
-        val row = rows[position]
+        // Satu snapshot untuk seluruh baris: foto, nama, dan
+        // jabatan SELALU dari akun yang sama.
+        val snapshot = rows
         val views = RemoteViews(context.packageName, R.layout.widget_eka_item)
-        views.setImageViewBitmap(
-            R.id.widget_avatar,
-            widgetAvatarBitmap(context, row.slotId, row.name),
-        )
+        val row = snapshot.getOrNull(position)
+        if (row == null) {
+            // Posisi di luar snapshot (data baru saja berubah):
+            // tampilkan baris kosong, jangan baris akun lain.
+            views.setTextViewText(R.id.widget_name, "")
+            views.setTextViewText(R.id.widget_role, "")
+            views.setTextViewText(R.id.widget_unread, "")
+            views.setTextViewText(R.id.widget_meta, "")
+            views.setViewVisibility(R.id.widget_token_row, View.GONE)
+            return views
+        }
+        views.setImageViewBitmap(R.id.widget_avatar, avatarFor(row))
         views.setTextViewText(R.id.widget_name, row.name)
-        views.setTextViewText(
-            R.id.widget_role,
-            row.role.ifEmpty { " " },
-        )
+        views.setTextViewText(R.id.widget_role, row.role)
         views.setTextViewText(
             R.id.widget_unread,
             if (row.unread > 0) "● ${row.unread}" else "",
@@ -165,6 +201,8 @@ private class EkaWidgetFactory(
             )
         } else {
             views.setViewVisibility(R.id.widget_token_row, View.GONE)
+            views.setProgressBar(R.id.widget_token_bar, 100, 0, false)
+            views.setTextViewText(R.id.widget_token_pct, "")
         }
         // Baris aktivitas: reset token • balasan hari ini •
         // terakhir dibuka — ringkasan "chat terakhir" versi
@@ -203,9 +241,17 @@ private class EkaWidgetFactory(
 
     override fun getViewTypeCount(): Int = 1
 
-    override fun getItemId(position: Int): Long = position.toLong()
+    // ID STABIL per akun (v0.12): sebelumnya ID = posisi dan
+    // hasStableIds=false — begitu urutan berubah (akun dibuka
+    // -> urutan paling-sering-dibuka bergeser), launcher memakai
+    // ulang tampilan baris berdasarkan posisi dan foto/nama bisa
+    // tertukar antar akun. ID dari slotId membuat tiap baris
+    // tetap menempel pada akunnya ke mana pun ia bergeser.
+    override fun getItemId(position: Int): Long =
+        rows.getOrNull(position)?.slotId?.hashCode()?.toLong()
+            ?: position.toLong()
 
-    override fun hasStableIds(): Boolean = false
+    override fun hasStableIds(): Boolean = true
 }
 
 /** Minta semua widget yang terpasang menggambar ulang
@@ -239,7 +285,23 @@ private fun widgetAvatarBitmap(context: Context, slotId: String, name: String): 
     val photoFile = File(File(context.filesDir, "account_photos"), "$slotId.jpg")
     val photoBmp = if (photoFile.exists()) {
         try {
-            BitmapFactory.decodeFile(photoFile.absolutePath)
+            // Perkecil saat decode (v0.12): foto asli bisa ribuan
+            // piksel — decode penuh di jalur widget lambat dan
+            // membuat baris basi tampil lebih lama.
+            val bounds = BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            BitmapFactory.decodeFile(photoFile.absolutePath, bounds)
+            var sample = 1
+            while (bounds.outWidth / (sample * 2) >= 192 &&
+                bounds.outHeight / (sample * 2) >= 192
+            ) {
+                sample *= 2
+            }
+            BitmapFactory.decodeFile(
+                photoFile.absolutePath,
+                BitmapFactory.Options().apply { inSampleSize = sample },
+            )
         } catch (_: Exception) {
             null
         }
