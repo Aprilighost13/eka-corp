@@ -321,11 +321,16 @@ private fun buildFocusWidgetViews(context: Context): RemoteViews {
         val role: String,
         val unread: Int,
         val tokenPct: Int,
+        val tokenReset: String,
+        val repliesToday: Int,
         val lastOpenedAt: Long,
         val lastReplyAt: Long,
         val snippet: String,
         val generatingSince: Long,
         val approvalPending: Boolean,
+        val vmText: String,
+        val sessionExpired: Boolean,
+        val email: String,
         val slotIndex: Int,
     )
     val acc = AccountStore.load(context)
@@ -333,17 +338,32 @@ private fun buildFocusWidgetViews(context: Context): RemoteViews {
             val slot = AccountRegistry.slotById(slotId) ?: return@mapNotNull null
             val stats = DashboardStore.getStats(context, slotId)
             val lastReply = DashboardStore.getLastReply(context, slotId)
+            val token = DashboardStore.getToken(context, slotId)
+            val acct = DashboardStore.getAccountInfo(context, slotId)
+            // Teks VM sama seperti Detail dashboard: "state • nama".
+            val vmText = when {
+                acct.vmState.isEmpty() -> ""
+                acct.vmName.isNotEmpty() &&
+                    !acct.vmName.equals(acct.vmState, ignoreCase = true) ->
+                    "${acct.vmState} • ${acct.vmName}"
+                else -> acct.vmState
+            }
             FocusData(
                 slotId = slotId,
                 name = name,
                 role = AccountRoleStore.get(context, slotId),
                 unread = stats.unread,
-                tokenPct = DashboardStore.getToken(context, slotId).remainingPct,
+                tokenPct = token.remainingPct,
+                tokenReset = token.resetText,
+                repliesToday = stats.repliesToday,
                 lastOpenedAt = stats.lastOpenedAt,
                 lastReplyAt = lastReply?.first ?: 0L,
                 snippet = lastReply?.second ?: "",
                 generatingSince = DashboardStore.getGeneratingSince(context, slotId),
                 approvalPending = ApprovalStore.isPending(context, slotId),
+                vmText = vmText,
+                sessionExpired = acct.sessionExpired,
+                email = AccountEmailStore.get(context, slotId),
                 slotIndex = AccountRegistry.slots.indexOf(slot),
             )
         }
@@ -353,6 +373,8 @@ private fun buildFocusWidgetViews(context: Context): RemoteViews {
         views.setTextViewText(R.id.focus_role, "")
         views.setTextViewText(R.id.focus_status, "Belum ada akun")
         views.setTextViewText(R.id.focus_snippet, "")
+        views.setTextViewText(R.id.focus_vm, "")
+        views.setTextViewText(R.id.focus_meta, "")
         return views
     }
     views.setImageViewBitmap(
@@ -363,6 +385,7 @@ private fun buildFocusWidgetViews(context: Context): RemoteViews {
     val sub = buildList {
         if (acc.role.isNotEmpty()) add(acc.role)
         if (acc.tokenPct >= 0) add("Token ${acc.tokenPct}% sisa")
+        if (acc.tokenReset.isNotEmpty()) add(acc.tokenReset)
         if (acc.unread > 0) add("${acc.unread} belum dibaca")
     }.joinToString(" • ")
     views.setTextViewText(R.id.focus_role, sub)
@@ -399,6 +422,22 @@ private fun buildFocusWidgetViews(context: Context): RemoteViews {
         R.id.focus_snippet,
         if (acc.snippet.isNotEmpty()) "“${acc.snippet}”" else "",
     )
+    // Baris VM (v0.14): mesin sesi akun ini + peringatan bila
+    // sesinya kedaluwarsa.
+    val vmLine = buildList {
+        if (acc.vmText.isNotEmpty()) add("🖥 ${acc.vmText}")
+        if (acc.sessionExpired) add("⚠ sesi kedaluwarsa")
+    }.joinToString(" • ")
+    views.setTextViewText(R.id.focus_vm, vmLine)
+    // Baris meta (v0.14): email, aktivitas hari ini, terakhir dibuka.
+    val metaLine = buildList {
+        if (acc.email.isNotEmpty()) add(acc.email)
+        if (acc.repliesToday > 0) add("${acc.repliesToday} balasan hari ini")
+        if (acc.lastOpenedAt > 0) {
+            add("dibuka ${focusRelativeText(acc.lastOpenedAt)}")
+        }
+    }.joinToString(" • ")
+    views.setTextViewText(R.id.focus_meta, metaLine)
     // PendingIntent khusus widget fokus (requestCode 1000+slot
     // supaya tidak menimpa PendingIntent widget daftar —
     // kesetaraan PendingIntent mengabaikan extra).

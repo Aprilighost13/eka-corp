@@ -3094,6 +3094,23 @@ open class MuseActivity : AppCompatActivity() {
                 }
                 return '';
               }
+              // Cadangan cuplikan (v0.14): selektor balasan di
+              // lastReplyText sering tidak cocok dengan DOM
+              // muse.ai sehingga cuplikan kosong — ambil paragraf
+              // terakhir yang masuk akal dari teks utama sebagai
+              // gantinya (balasan terbaru ada di bawah).
+              function fallbackSnippet() {
+                try {
+                  var r = rootEl();
+                  var t = (r ? (r.innerText || '') : '').replace(/\n{2,}/g, '\n\n');
+                  var parts = t.split('\n\n');
+                  for (var i = parts.length - 1; i >= 0; i--) {
+                    var p = parts[i].replace(/\s+/g, ' ').trim();
+                    if (p.length > 10) return p;
+                  }
+                } catch (e) {}
+                return '';
+              }
               function finish() {
                 generating = false;
                 stopSeen = false;
@@ -3101,7 +3118,9 @@ open class MuseActivity : AppCompatActivity() {
                 growthChecks = 0;
                 lastLen = 0;
                 startedNotified = false;
-                try { window.MuseNotifyBridge.onReplyFinished(lastReplyText().slice(0, 140)); } catch (e) {}
+                var snip = lastReplyText();
+                if (!snip) snip = fallbackSnippet();
+                try { window.MuseNotifyBridge.onReplyFinished(snip.slice(0, 140)); } catch (e) {}
               }
               function check() {
                 var stop = stopPresent();
