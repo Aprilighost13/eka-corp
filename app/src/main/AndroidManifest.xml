@@ -139,6 +139,15 @@
             android:exported="false"
             android:process=":acc_15" />
 
+        <!-- Penerus ketukan widget (v0.10): tanpa tampilan,
+             langsung meneruskan ke sesi akun yang diketuk. -->
+        <activity
+            android:name=".WidgetTapActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.NoDisplay" />
+
         <!-- Widget layar utama (v0.8): daftar akun, ketuk untuk
              membuka sesi akun itu. -->
         <receiver
