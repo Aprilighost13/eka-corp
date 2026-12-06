@@ -10,8 +10,8 @@
 
     <ImageView
         android:id="@+id/focus_avatar"
-        android:layout_width="64dp"
-        android:layout_height="64dp"
+        android:layout_width="72dp"
+        android:layout_height="72dp"
         android:layout_marginEnd="10dp"
         android:contentDescription="@null" />
 
@@ -54,9 +54,27 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
             android:ellipsize="end"
-            android:maxLines="2"
+            android:maxLines="3"
             android:textColor="#C8D7CD"
             android:textSize="11sp" />
+
+        <TextView
+            android:id="@+id/focus_vm"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="3dp"
+            android:maxLines="1"
+            android:textColor="#8FA89A"
+            android:textSize="11sp" />
+
+        <TextView
+            android:id="@+id/focus_meta"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="1dp"
+            android:maxLines="1"
+            android:textColor="#8FA89A"
+            android:textSize="10sp" />
 
     </LinearLayout>
 
