@@ -1365,6 +1365,10 @@ open class MuseActivity : AppCompatActivity() {
                     AccountRegistry.slotById(id)?.activity ==
                         this@MuseActivity::class.java
                 }?.second ?: "Muse"
+            // Panel sudah terverifikasi hilang (v0.11): notif
+            // "Menunggu persetujuan" untuk akun ini tidak berlaku
+            // lagi — batalkan supaya tidak tertinggal menyesatkan.
+            NotificationHelper.cancelApproval(this@MuseActivity, slotIndex)
             NotificationHelper.notifyAutoApproved(
                 this@MuseActivity,
                 name,
@@ -2683,56 +2687,129 @@ open class MuseActivity : AppCompatActivity() {
                 } catch (e) {}
                 return null;
               }
-              // Setujui otomatis yang aman (v0.7): hanya berjalan
-              // saat saklar di Pengaturan dashboard MENYALA
-              // (ditanya ke native lewat isAutoApproveEnabled
-              // tiap kali — tidak di-cache di JS). Teks panel
-              // diperiksa daftar kata BERBAHAYA: kalau memuat
-              // salah satunya, TIDAK diklik — laporan
-              // onApprovalDetected biasa yang berlaku, user yang
-              // memutuskan. Aman -> cari tombol setuju di dalam
-              // kontainer panel (atau elemen temuan itu sendiri
-              // bila dia tombolnya), klik, lalu lapor lewat
-              // onAutoApproved. Dipanggil hanya pada transisi
-              // pending false->true dari detectApproval, jadi
-              // satu panel hanya dicoba sekali.
+              // Setujui otomatis yang aman (v0.7; klik TERVERIFIKASI
+              // v0.11): hanya berjalan saat saklar di Pengaturan
+              // dashboard MENYALA (ditanya ke native lewat
+              // isAutoApproveEnabled tiap kali — tidak di-cache
+              // di JS). Teks panel diperiksa daftar kata
+              // BERBAHAYA: kalau memuat salah satunya, TIDAK
+              // diklik — laporan onApprovalDetected biasa yang
+              // berlaku, user yang memutuskan. Aman -> tombol
+              // setuju ASLI di panel ditekan dengan rangkaian
+              // event realistis (pointer/mouse/click), lalu
+              // hasilnya DIVERIFIKASI: panel dicari ulang setelah
+              // jeda. "Disetujui otomatis" (onAutoApproved) hanya
+              // dilaporkan bila panel BENAR-BENAR hilang; kalau
+              // masih ada, dicoba sekali lagi dengan click()
+              // biasa, dan bila tetap ada, yang berlaku laporan
+              // "Menunggu persetujuan" biasa — tidak ada klaim
+              // sukses palsu seperti v0.7 (di HP user kliknya
+              // tidak kena tapi sukses tetap dilaporkan).
+              // Selama percobaan berjalan, laporan pending
+              // ditunda supaya user tidak menerima dua notif
+              // bertentangan; hasil verifikasi yang menentukan
+              // notif mana yang terbit. Dipanggil hanya pada
+              // transisi pending false->true dari detectApproval,
+              // jadi satu panel hanya dicoba sekali.
               var DANGER_RE = /(hapus|delete|keluar|log\s*out|logout|bayar|payment|checkout|kata sandi|password|langganan|subscription|nonaktifkan|deactivate|tutup akun|close account)/i;
+              function findApproveButton(found) {
+                var btn = null;
+                if (found.el && visible(found.el) &&
+                    APPROVE_RE.test(signals(found.el))) {
+                  btn = found.el;
+                }
+                if (!btn && found.container && found.container.querySelectorAll) {
+                  var inner = found.container.querySelectorAll(
+                    'button, [role="button"]'
+                  );
+                  for (var i = 0; i < inner.length; i++) {
+                    if (visible(inner[i]) && APPROVE_RE.test(signals(inner[i]))) {
+                      btn = inner[i];
+                      break;
+                    }
+                  }
+                }
+                return btn;
+              }
+              // Tekan tombol seperti jari sungguhan: rangkaian
+              // pointerdown/mousedown/pointerup/mouseup/click
+              // dengan koordinat tengah tombol — click() polos
+              // v0.7 terbukti tidak selalu menggerakkan UI.
+              function realisticClick(el) {
+                try { if (el.focus) el.focus(); } catch (e) {}
+                var x = 0, y = 0;
+                try {
+                  var r = el.getBoundingClientRect();
+                  x = r.left + r.width / 2;
+                  y = r.top + r.height / 2;
+                } catch (e) {}
+                var opts = {
+                  bubbles: true, cancelable: true, view: window,
+                  clientX: x, clientY: y, button: 0
+                };
+                function fire(type, Ctor) {
+                  try { el.dispatchEvent(new Ctor(type, opts)); } catch (e) {}
+                }
+                if (window.PointerEvent) fire('pointerdown', PointerEvent);
+                fire('mousedown', MouseEvent);
+                if (window.PointerEvent) fire('pointerup', PointerEvent);
+                fire('mouseup', MouseEvent);
+                fire('click', MouseEvent);
+              }
+              // Kembalikan true bila klik benar-benar dicoba
+              // (laporan pending ditunda ke hasil verifikasi);
+              // false bila tidak dicoba (saklar mati / panel
+              // berbahaya / tombol tak ketemu) — pemanggil lalu
+              // memakai laporan biasa.
               function tryAutoApprove(found, snippet) {
                 try {
-                  if (!window.MuseAccountBridge) return;
-                  if (!window.MuseAccountBridge.isAutoApproveEnabled) return;
-                  if (!window.MuseAccountBridge.isAutoApproveEnabled()) return;
+                  if (!window.MuseAccountBridge) return false;
+                  if (!window.MuseAccountBridge.isAutoApproveEnabled) return false;
+                  if (!window.MuseAccountBridge.isAutoApproveEnabled()) return false;
                   var panelText = '';
                   try {
                     panelText = String(
                       (found.container && found.container.innerText) || snippet || ''
                     );
                   } catch (e) {}
-                  if (DANGER_RE.test(panelText)) return;
-                  var btn = null;
-                  if (found.el && visible(found.el) &&
-                      APPROVE_RE.test(signals(found.el))) {
-                    btn = found.el;
-                  }
-                  if (!btn && found.container && found.container.querySelectorAll) {
-                    var inner = found.container.querySelectorAll(
-                      'button, [role="button"]'
-                    );
-                    for (var i = 0; i < inner.length; i++) {
-                      if (visible(inner[i]) && APPROVE_RE.test(signals(inner[i]))) {
-                        btn = inner[i];
-                        break;
+                  if (DANGER_RE.test(panelText)) return false;
+                  var btn = findApproveButton(found);
+                  if (!btn) return false;
+                  realisticClick(btn);
+                  var reportApproved = function() {
+                    try {
+                      if (window.MuseAccountBridge.onAutoApproved) {
+                        window.MuseAccountBridge.onAutoApproved(snippet || '');
                       }
-                    }
-                  }
-                  if (!btn) return;
-                  btn.click();
-                  try {
-                    if (window.MuseAccountBridge.onAutoApproved) {
-                      window.MuseAccountBridge.onAutoApproved(snippet || '');
-                    }
-                  } catch (e) {}
+                    } catch (e) {}
+                  };
+                  var reportWaiting = function() {
+                    try {
+                      if (window.MuseAccountBridge.onApprovalDetected) {
+                        window.MuseAccountBridge.onApprovalDetected(true, snippet || '');
+                      }
+                    } catch (e) {}
+                  };
+                  setTimeout(function() {
+                    var still = null;
+                    try { still = findApproval(); } catch (e) {}
+                    if (!still) { reportApproved(); return; }
+                    // Panel masih ada: satu percobaan terakhir
+                    // dengan click() biasa pada tombol yang
+                    // ditemukan ulang, lalu verifikasi lagi.
+                    var btn2 = null;
+                    try { btn2 = findApproveButton(still); } catch (e) {}
+                    if (!btn2) { reportWaiting(); return; }
+                    try { btn2.click(); } catch (e) {}
+                    setTimeout(function() {
+                      var still2 = null;
+                      try { still2 = findApproval(); } catch (e) {}
+                      if (!still2) reportApproved(); else reportWaiting();
+                    }, 800);
+                  }, 1000);
+                  return true;
                 } catch (e) {}
+                return false;
               }
               function detectApproval() {
                 try {
@@ -2747,12 +2824,21 @@ open class MuseActivity : AppCompatActivity() {
                         .replace(/\s+/g, ' ').trim().slice(0, 140);
                     } catch (e) {}
                   }
-                  try {
-                    if (window.MuseAccountBridge && window.MuseAccountBridge.onApprovalDetected) {
-                      window.MuseAccountBridge.onApprovalDetected(pending, snippet);
-                    }
-                  } catch (e) {}
-                  if (pending && found) tryAutoApprove(found, snippet);
+                  // Panel baru + setujui otomatis dicoba: laporan
+                  // pending DITUNDA ke hasil verifikasi klik
+                  // (sukses -> onAutoApproved; gagal -> laporan
+                  // "Menunggu persetujuan" dari reportWaiting).
+                  var attempted = false;
+                  if (pending && found) {
+                    attempted = tryAutoApprove(found, snippet);
+                  }
+                  if (!attempted) {
+                    try {
+                      if (window.MuseAccountBridge && window.MuseAccountBridge.onApprovalDetected) {
+                        window.MuseAccountBridge.onApprovalDetected(pending, snippet);
+                      }
+                    } catch (e) {}
+                  }
                 } catch (e) {}
               }
               window.__museDetectApproval = detectApproval;
