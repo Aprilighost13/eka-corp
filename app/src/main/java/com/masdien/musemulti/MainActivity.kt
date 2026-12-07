@@ -393,6 +393,45 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(autoHint)
 
+        // -- Saklar Tampilan Tab (v0.17) --
+        val tabRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(14), 0, 0)
+        }
+        val tabLabel = TextView(this).apply {
+            text = "Tampilan Tab"
+            textSize = 16f
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f,
+            )
+        }
+        val tabSwitch = Switch(this).apply {
+            isChecked = AppSettings.isTabViewEnabled(this@MainActivity)
+            setOnCheckedChangeListener { _, checked ->
+                AppSettings.setTabViewEnabled(this@MainActivity, checked)
+                // Dashboard digambar ulang seketika supaya
+                // perubahan kolomnya langsung kelihatan.
+                refresh()
+            }
+        }
+        tabRow.addView(tabLabel)
+        tabRow.addView(tabSwitch)
+        container.addView(tabRow)
+        val tabHint = TextView(this).apply {
+            text = "Ala tablet: dashboard 2 kolom, bilah foto akun " +
+                "di bawah sesi, Enter = kirim (Shift+Enter = baris " +
+                "baru). Sesi yang sedang terbuka berubah saat " +
+                "dibuka lagi."
+            textSize = 12f
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            setPadding(0, dp(4), 0, 0)
+        }
+        container.addView(tabHint)
+
         // -- Tombol Tes notifikasi (v0.7): memisahkan jalur
         // pengiriman dari pendeteksi — sekali ketuk, notifikasi
         // contoh langsung dikirim saat itu juga. --
@@ -712,11 +751,69 @@ class MainActivity : AppCompatActivity() {
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
+    // Baris kartu dashboard yang sedang diisi pada mode
+    // Tampilan Tab (kartu dipasang berpasangan, 2 kolom).
+    private var pendingCardRow: LinearLayout? = null
+
+    /** Tempel satu kartu akun ke dashboard. Mode mobile:
+     * langsung satu kolom seperti biasa. Mode Tampilan Tab:
+     * kartu dipasang berpasangan dalam baris 2 kolom. */
+    private fun attachDashboardCard(
+        card: LinearLayout,
+        singleParams: LinearLayout.LayoutParams,
+    ) {
+        if (!AppSettings.isTabViewEnabled(this)) {
+            listLayout.addView(card, singleParams)
+            return
+        }
+        var row = pendingCardRow
+        if (row == null) {
+            row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(12) }
+            }
+            pendingCardRow = row
+            listLayout.addView(row)
+        }
+        val first = row.childCount == 0
+        card.layoutParams = LinearLayout.LayoutParams(
+            0,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            1f,
+        ).apply {
+            if (first) marginEnd = dp(6) else marginStart = dp(6)
+        }
+        row.addView(card)
+        if (row.childCount == 2) pendingCardRow = null
+    }
+
+    /** Tutup baris kartu terakhir (jumlah akun ganjil): beri
+     * pengganjal tak terlihat supaya kartu terakhir tetap
+     * setengah lebar, tidak melebar penuh. */
+    private fun finishCardRow() {
+        val row = pendingCardRow ?: return
+        pendingCardRow = null
+        if (row.childCount == 1) {
+            row.addView(
+                View(this),
+                LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1f,
+                ).apply { marginStart = dp(6) },
+            )
+        }
+    }
+
     private fun refresh() {
         // Widget layar utama (v0.8) ikut disegarkan tiap
         // dashboard digambar ulang.
         EkaWidget.notifyWidgetsChanged(this)
         listLayout.removeAllViews()
+        pendingCardRow = null
         val pad = dp(20)
         listLayout.setPadding(pad, dp(32), pad, pad)
 
@@ -1509,8 +1606,9 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { bottomMargin = dp(12) }
-            listLayout.addView(card, cardParams)
+            attachDashboardCard(card, cardParams)
         }
+        finishCardRow()
 
         // Tombol tambah akun
         val addButton = Button(this).apply {
