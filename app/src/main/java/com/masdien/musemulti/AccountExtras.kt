@@ -193,6 +193,7 @@ object CookieImportStore {
 object AppSettings {
     private const val PREFS = "app_settings"
     private const val KEY_AUTO_APPROVE = "auto_approve_safe"
+    private const val KEY_TAB_VIEW = "tab_view"
 
     /** Saklar "Setujui otomatis yang aman" (v0.7). Default MATI. */
     fun isAutoApproveEnabled(context: Context): Boolean =
@@ -203,6 +204,21 @@ object AppSettings {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_AUTO_APPROVE, enabled)
+            .apply()
+    }
+
+    /** Saklar "Tampilan Tab" (v0.17). Default MATI (tampilan
+     * mobile seperti biasa). Nyala: dashboard 2 kolom, bilah
+     * foto+nama akun di bawah sesi (di tengah), dan Enter di
+     * sesi = kirim (Shift+Enter = baris baru) ala desktop. */
+    fun isTabViewEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_TAB_VIEW, false)
+
+    fun setTabViewEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_TAB_VIEW, enabled)
             .apply()
     }
 }
