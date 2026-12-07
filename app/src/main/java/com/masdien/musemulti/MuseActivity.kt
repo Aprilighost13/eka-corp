@@ -181,6 +181,29 @@ open class MuseActivity : AppCompatActivity() {
             settings.javaScriptEnabled = true // muse.ai butuh JS
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
+            // Panel "Browser session" muse.ai (v0.15): di tablet
+            // user panel ini berhenti selamanya di "Connecting"
+            // padahal di HP tampil normal. Panel itu konten
+            // lintas-origin di dalam halaman (iframe/streaming) —
+            // WebView secara bawaan menolak cookie pihak ketiga
+            // dan jendela baru, dan dua penolakan itulah yang
+            // membuatnya tidak pernah tersambung. Longgarkan:
+            // cookie pihak ketiga diterima untuk WebView ini,
+            // jendela baru didukung (ditangani onCreateWindow di
+            // WebChromeClient), konten campuran mode kompatibel,
+            // dan media boleh berputar tanpa gestur (streaming
+            // panel tidak menunggu ketukan).
+            settings.setSupportMultipleWindows(true)
+            settings.mediaPlaybackRequiresUserGesture = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                settings.mixedContentMode =
+                    android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                try {
+                    CookieManager.getInstance()
+                        .setAcceptThirdPartyCookies(this, true)
+                } catch (_: Exception) {
+                }
+            }
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView, url: String) {
                     super.onPageFinished(view, url)
@@ -251,6 +274,35 @@ open class MuseActivity : AppCompatActivity() {
                 }
             }
             webChromeClient = object : WebChromeClient() {
+                // Jendela baru (window.open / target=_blank,
+                // v0.15): tanpa override ini permintaan jendela
+                // baru hilang begitu saja. Panel Browser muse.ai
+                // termasuk yang bisa lewat jalur ini. Trik umum:
+                // buat WebView sementara, tangkap URL tujuannya,
+                // lalu muat di WebView utama ini.
+                override fun onCreateWindow(
+                    view: WebView,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: android.os.Message?,
+                ): Boolean {
+                    val transport =
+                        resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                    val popup = WebView(view.context)
+                    popup.webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            v: WebView,
+                            request: android.webkit.WebResourceRequest,
+                        ): Boolean {
+                            view.loadUrl(request.url.toString())
+                            return true
+                        }
+                    }
+                    transport.webView = popup
+                    resultMsg.sendToTarget()
+                    return true
+                }
+
                 // Tanpa ini, tap tombol + (attach file) di chat tidak
                 // menghasilkan apa-apa — WebView tidak membuka pemilih
                 // file sendiri.
