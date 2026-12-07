@@ -223,7 +223,14 @@ open class MuseActivity : AppCompatActivity() {
                     // pesan). Di-inject sekali per dokumen; listener-
                     // nya menempel di document jadi tetap jalan
                     // walau muse.ai pindah halaman ala SPA.
-                    view.evaluateJavascript(ENTER_NEWLINE_JS, null)
+                    // Mode Tampilan Tab (v0.17): JS ini TIDAK
+                    // disuntikkan — Enter mengikuti perilaku
+                    // bawaan muse.ai ala desktop (Enter = kirim,
+                    // Shift+Enter = baris baru), sesuai keyboard
+                    // fisik tablet.
+                    if (!AppSettings.isTabViewEnabled(this@MuseActivity)) {
+                        view.evaluateJavascript(ENTER_NEWLINE_JS, null)
+                    }
                     // Penangkap klik link download blob: + pengirim isi
                     // file ke aplikasi (lihat DOWNLOAD_BRIDGE_JS).
                     view.evaluateJavascript(DOWNLOAD_BRIDGE_JS, null)
@@ -479,28 +486,118 @@ open class MuseActivity : AppCompatActivity() {
         })
         refreshSwitchPill()
 
+        val tabView = AppSettings.isTabViewEnabled(this)
         rootLayout = FrameLayout(this).apply {
             addView(
                 webView,
                 FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT,
-                ),
+                ).apply {
+                    // Mode Tab: sisakan ruang untuk bilah bawah.
+                    if (tabView) bottomMargin = dp(64)
+                },
             )
-            val margin = (16 * resources.displayMetrics.density).toInt()
-            val params = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                gravity = Gravity.TOP or Gravity.END
-                setMargins(margin, margin, margin, margin)
+            if (!tabView) {
+                val margin = (16 * resources.displayMetrics.density).toInt()
+                val params = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.END
+                    setMargins(margin, margin, margin, margin)
+                }
+                addView(switchButton, params)
             }
-            addView(switchButton, params)
         }
         setContentView(rootLayout)
-        // Tempelkan posisi tombol yang terakhir disimpan (kalau ada);
-        // kalau belum pernah digeser, tetap di pojok kanan atas.
-        rootLayout.post { restoreSwitchButtonPosition() }
+        if (tabView) {
+            // Bilah ganti akun bawah (v0.17): foto + nama akun
+            // berjajar di tengah, meniru aplikasi Tab.
+            rootLayout.addView(
+                buildBottomTabBar(),
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    dp(64),
+                ).apply { gravity = Gravity.BOTTOM },
+            )
+        } else {
+            // Tempelkan posisi tombol yang terakhir disimpan (kalau ada);
+            // kalau belum pernah digeser, tetap di pojok kanan atas.
+            rootLayout.post { restoreSwitchButtonPosition() }
+        }
+    }
+
+    /** Bilah ganti akun bawah (v0.17, mode Tampilan Tab):
+     * foto + nama tiap akun berjajar DI TENGAH di bawah sesi —
+     * meniru bilah aplikasi Tab, tapi rata tengah sesuai
+     * permintaan Pak Bos. Ketuk foto = buka sesi akun itu
+     * (sesi ini tetap hidup di latar, sama seperti menu pill). */
+    private fun buildBottomTabBar(): android.view.View {
+        val currentSlotId =
+            AccountRegistry.slots.firstOrNull { it.activity == this::class.java }?.id
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+        }
+        for ((slotId, name) in AccountStore.load(this)) {
+            val isCurrent = slotId == currentSlotId
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                if (isCurrent) {
+                    setBackgroundColor(Color.rgb(0x1E, 0x2A, 0x27))
+                }
+                setOnClickListener {
+                    if (!isCurrent) {
+                        AccountRegistry.slotById(slotId)?.let { slot ->
+                            startActivity(
+                                Intent(
+                                    this@MuseActivity,
+                                    slot.activity,
+                                ).apply {
+                                    addFlags(
+                                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
+                                    )
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+            item.addView(ImageView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+                setImageBitmap(pillAvatarBitmap(slotId, name))
+            })
+            item.addView(TextView(this).apply {
+                text = name
+                textSize = 10f
+                gravity = Gravity.CENTER
+                maxLines = 1
+                setTextColor(
+                    if (isCurrent) Color.rgb(0xE0, 0x8A, 0x3B)
+                    else Color.rgb(0x8F, 0xA8, 0x9A),
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(2) }
+            })
+            row.addView(item)
+        }
+        return android.widget.HorizontalScrollView(this).apply {
+            setBackgroundColor(Color.rgb(0x12, 0x1C, 0x1B))
+            isHorizontalScrollBarEnabled = false
+            addView(
+                row,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ).apply { gravity = Gravity.CENTER_HORIZONTAL },
+            )
+        }
     }
 
     /** Segarkan isi pill switch (v0.8): foto, nama, dan jabatan
