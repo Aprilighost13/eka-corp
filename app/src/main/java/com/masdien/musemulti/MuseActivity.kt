@@ -44,7 +44,11 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
 import kotlin.math.abs
 
 /**
@@ -87,6 +91,9 @@ open class MuseActivity : AppCompatActivity() {
     private lateinit var switchNameLabel: TextView
     private lateinit var switchRoleLabel: TextView
     private lateinit var rootLayout: FrameLayout
+    private var bottomTabBar: View? = null
+    private var webUserAgent: String = ""
+    private var avatarSyncPending = false
 
     /** Status drag tombol switch (dipakai OnTouchListener). */
     private var dragDownRawX = 0f
@@ -176,9 +183,11 @@ open class MuseActivity : AppCompatActivity() {
 
         // Mode "Ambil email" (v0.7): ditentukan intent pembuka.
         fetchEmailMode = intent.getBooleanExtra(EXTRA_FETCH_EMAIL, false)
+        avatarSyncPending = intent.getBooleanExtra(EXTRA_SYNC_AVATAR, false)
 
         webView = WebView(this).apply {
             settings.javaScriptEnabled = true // muse.ai butuh JS
+            webUserAgent = settings.userAgentString ?: ""
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
             // Panel "Browser session" muse.ai (v0.15): di tablet
@@ -242,6 +251,25 @@ open class MuseActivity : AppCompatActivity() {
                     // persen sisa + reset dari layar Usage — lihat
                     // TOKEN_JS. Best-effort, diam kalau tidak ketemu.
                     view.evaluateJavascript(TOKEN_JS, null)
+                    // Foto Muse otomatis (v0.18): cari avatar Muse
+                    // di halaman sesi ini dan simpan sebagai foto
+                    // akun, supaya user tidak perlu upload manual
+                    // untuk tiap akun. Hanya di muse.ai, bukan di
+                    // halaman pusat akun Meta.
+                    val host = try {
+                        Uri.parse(url).host.orEmpty()
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    if (!fetchEmailMode &&
+                        (host == "muse.ai" || host.endsWith(".muse.ai"))
+                    ) {
+                        view.evaluateJavascript(AVATAR_JS, null)
+                        if (avatarSyncPending) {
+                            avatarSyncPending = false
+                            view.postDelayed({ requestAvatarSync() }, 1200)
+                        }
+                    }
                     // Tangkap cookie sesi (v0.7): proses ini pemilik
                     // CookieManager akun ini — simpan cookie mentah
                     // per domain ke CookieStore untuk ekspor sesi
@@ -514,8 +542,9 @@ open class MuseActivity : AppCompatActivity() {
         if (tabView) {
             // Bilah ganti akun bawah (v0.17): foto + nama akun
             // berjajar di tengah, meniru aplikasi Tab.
+            bottomTabBar = buildBottomTabBar()
             rootLayout.addView(
-                buildBottomTabBar(),
+                bottomTabBar,
                 FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     dp(64),
@@ -597,6 +626,38 @@ open class MuseActivity : AppCompatActivity() {
                     FrameLayout.LayoutParams.MATCH_PARENT,
                 ).apply { gravity = Gravity.CENTER_HORIZONTAL },
             )
+        }
+    }
+
+    /** Gambar ulang bilah bawah Tampilan Tab setelah foto akun
+     * berubah oleh sinkronisasi avatar otomatis (v0.18). */
+    private fun refreshBottomTabBar() {
+        val oldBar = bottomTabBar ?: return
+        if (!::rootLayout.isInitialized) return
+        val index = rootLayout.indexOfChild(oldBar)
+        if (index < 0) return
+        val params = oldBar.layoutParams
+        rootLayout.removeViewAt(index)
+        bottomTabBar = buildBottomTabBar()
+        rootLayout.addView(bottomTabBar, index, params)
+    }
+
+    /** Minta AVATAR_JS mengambil ulang avatar Muse sekarang
+     * (menu "Ambil foto Muse otomatis" di dashboard). */
+    private fun requestAvatarSync() {
+        if (!::webView.isInitialized) return
+        webView.evaluateJavascript(
+            "if (window.__museSyncAvatar) { window.__museSyncAvatar(true); true; } else { false; }",
+        ) { result ->
+            if (result != "true") {
+                webView.evaluateJavascript(AVATAR_JS, null)
+                webView.postDelayed({
+                    webView.evaluateJavascript(
+                        "if (window.__museSyncAvatar) window.__museSyncAvatar(true);",
+                        null,
+                    )
+                }, 900)
+            }
         }
     }
 
@@ -966,6 +1027,9 @@ open class MuseActivity : AppCompatActivity() {
         if (intent.getBooleanExtra(EXTRA_CALL, false) && !callStartHandled) {
             callStartHandled = true
             startCallSearch()
+        }
+        if (intent.getBooleanExtra(EXTRA_SYNC_AVATAR, false)) {
+            requestAvatarSync()
         }
     }
 
@@ -1493,6 +1557,65 @@ open class MuseActivity : AppCompatActivity() {
             }
         }
 
+        /** Nama yang dipakai AVATAR_JS untuk mengenali avatar
+         * Muse akun ini: nama manual dashboard + nama terdeteksi
+         * dari sesi + "Muse" sebagai fallback. */
+        @JavascriptInterface
+        fun getAvatarNamesJson(): String {
+            val slotId = mySlotId()
+            val names = linkedSetOf<String>()
+            AccountStore.load(this@MuseActivity)
+                .firstOrNull { (id, _) -> id == slotId }
+                ?.second
+                ?.takeIf { it.isNotBlank() }
+                ?.let { names.add(it) }
+            if (slotId != null) {
+                DashboardStore.getAccountInfo(this@MuseActivity, slotId)
+                    .detectedName
+                    .takeIf { it.isNotBlank() }
+                    ?.let { names.add(it) }
+            }
+            names.add("Muse")
+            return org.json.JSONArray(names.toList()).toString()
+        }
+
+        /** Avatar Muse berhasil dibaca halaman sebagai base64
+         * (v0.18). Disimpan sebagai foto akun ini kecuali user
+         * mengunci foto manual setelah v0.18. */
+        @JavascriptInterface
+        fun onAvatarDetected(base64: String, sourceKey: String) {
+            if (base64.length > 7_000_000) return
+            try {
+                val bytes = Base64.decode(base64, Base64.DEFAULT)
+                saveAutoAvatar(bytes, sourceKey)
+            } catch (_: Exception) {
+                // Best-effort: foto lama tetap dipakai.
+            }
+        }
+
+        /** Halaman menemukan URL avatar tapi tidak bisa membaca
+         * isinya (CORS). Native mengunduhnya hanya dari host
+         * Muse/Meta/CDN gambar yang dikenal, memakai cookie
+         * sesi akun ini bila ada. */
+        @JavascriptInterface
+        fun onAvatarUrl(url: String) {
+            val slotId = mySlotId() ?: return
+            if (AccountPhotoStore.isManualLocked(this@MuseActivity, slotId)) return
+            val photoFile = File(
+                File(filesDir, "account_photos"),
+                "$slotId.jpg",
+            )
+            if (photoFile.isFile &&
+                AccountPhotoStore.autoSourceKey(this@MuseActivity, slotId) == url
+            ) {
+                return
+            }
+            Thread {
+                val bytes = downloadAvatarBytes(url) ?: return@Thread
+                saveAutoAvatar(bytes, url)
+            }.start()
+        }
+
         /** Saklar "Setujui otomatis yang aman" (v0.7) untuk
          * TOKEN_JS: dibaca segar dari AppSettings tiap panggilan
          * (SharedPreferences antar-proses bisa basi bila di-cache,
@@ -1556,6 +1679,147 @@ open class MuseActivity : AppCompatActivity() {
                     Toast.LENGTH_LONG,
                 ).show()
             }
+        }
+    }
+
+    /** Simpan avatar Muse hasil sinkronisasi otomatis sebagai
+     * foto akun ini (v0.18). Gambar divalidasi, diperkecil maks
+     * 512px, ditulis atomik, dan hanya diganti bila isinya
+     * benar-benar berubah. Foto manual yang dikunci user tidak
+     * ditimpa. true bila file foto berubah. */
+    private fun saveAutoAvatar(bytes: ByteArray, sourceKey: String): Boolean {
+        val slotId = mySlotId() ?: return false
+        if (bytes.isEmpty() || bytes.size > 5_000_000) return false
+        if (AccountPhotoStore.isManualLocked(this, slotId)) return false
+        val dir = File(filesDir, "account_photos")
+        val photoFile = File(dir, "$slotId.jpg")
+        if (sourceKey.isNotBlank() && photoFile.isFile &&
+            AccountPhotoStore.autoSourceKey(this, slotId) == sourceKey
+        ) {
+            return false
+        }
+        return try {
+            val bounds = BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth < 32 || bounds.outHeight < 32 ||
+                bounds.outWidth > 4096 || bounds.outHeight > 4096
+            ) {
+                return false
+            }
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 1024) {
+                sample *= 2
+            }
+            val decoded = BitmapFactory.decodeByteArray(
+                bytes,
+                0,
+                bytes.size,
+                BitmapFactory.Options().apply { inSampleSize = sample },
+            ) ?: return false
+            val scale = minOf(
+                1f,
+                512f / maxOf(decoded.width, decoded.height).toFloat(),
+            )
+            val bitmap = if (scale < 1f) {
+                Bitmap.createScaledBitmap(
+                    decoded,
+                    (decoded.width * scale).toInt().coerceAtLeast(1),
+                    (decoded.height * scale).toInt().coerceAtLeast(1),
+                    true,
+                )
+            } else {
+                decoded
+            }
+            val out = ByteArrayOutputStream()
+            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)) {
+                return false
+            }
+            val jpeg = out.toByteArray()
+            val hash = MessageDigest.getInstance("SHA-256")
+                .digest(jpeg)
+                .joinToString("") { "%02x".format(it) }
+            if (photoFile.isFile &&
+                AccountPhotoStore.autoHash(this, slotId) == hash
+            ) {
+                AccountPhotoStore.markAuto(this, slotId, sourceKey, hash)
+                return false
+            }
+            dir.mkdirs()
+            val tmp = File(dir, "$slotId.jpg.tmp")
+            tmp.writeBytes(jpeg)
+            if (!tmp.renameTo(photoFile)) {
+                photoFile.writeBytes(jpeg)
+                tmp.delete()
+            }
+            AccountPhotoStore.markAuto(this, slotId, sourceKey, hash)
+            EkaWidget.notifyWidgetsChanged(this)
+            runOnUiThread {
+                refreshSwitchPill()
+                refreshBottomTabBar()
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** Unduh avatar dari URL yang ditemukan halaman. Hanya
+     * HTTPS dari host Muse/Meta/CDN gambar dikenal; ukuran dan
+     * tipe dibatasi, lalu isinya tetap divalidasi sebagai gambar
+     * oleh saveAutoAvatar(). */
+    private fun downloadAvatarBytes(urlText: String): ByteArray? {
+        return try {
+            val url = URL(urlText)
+            val host = url.host.lowercase()
+            val allowed = listOf(
+                "muse.ai",
+                "meta.com",
+                "facebook.com",
+                "fbcdn.net",
+                "cloudfront.net",
+                "googleusercontent.com",
+            ).any { host == it || host.endsWith(".$it") }
+            if (url.protocol != "https" || !allowed) return null
+            val conn = url.openConnection() as HttpURLConnection
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 10_000
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("Accept", "image/*")
+            if (webUserAgent.isNotBlank()) {
+                conn.setRequestProperty("User-Agent", webUserAgent)
+            }
+            try {
+                val cookie = CookieManager.getInstance().getCookie(urlText)
+                if (!cookie.isNullOrBlank()) {
+                    conn.setRequestProperty("Cookie", cookie)
+                }
+            } catch (_: Exception) {
+            }
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
+            val type = conn.contentType.orEmpty().lowercase()
+            if (type.isNotEmpty() && !type.startsWith("image/") &&
+                type != "application/octet-stream"
+            ) {
+                return null
+            }
+            if (conn.contentLength > 5_000_000) return null
+            conn.inputStream.use { input ->
+                val out = ByteArrayOutputStream()
+                val buffer = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    total += read
+                    if (total > 5_000_000) return null
+                    out.write(buffer, 0, read)
+                }
+                out.toByteArray()
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -1750,6 +2014,9 @@ open class MuseActivity : AppCompatActivity() {
          * membuka pusat akun Meta untuk membaca email asli akun
          * ("Ambil email" di Detail kartu, v0.7). */
         const val EXTRA_FETCH_EMAIL = "extra_fetch_email"
+        /** Intent extra dari dashboard: ambil ulang foto Muse
+         * akun ini sekarang (v0.18). */
+        const val EXTRA_SYNC_AVATAR = "extra_sync_avatar"
         /** JALUR LAMA (v0.23, SUDAH TIDAK DIPAKAI): layar Usage
          * diduga ada di URL "https://muse.ai/settings/usage".
          * Koreksi user 3 Des: meter token sebenarnya ada di dalam
@@ -3074,6 +3341,248 @@ open class MuseActivity : AppCompatActivity() {
               setTimeout(function() { detectIdentity(); detectCallButton(); detectApproval(); }, 2500);
             })();
         """
+        /**
+         * Sinkronisasi foto Muse otomatis (v0.18).
+         *
+         * Muse tidak menyediakan API publik untuk avatar akun,
+         * jadi script ini mencari kandidat gambar avatar di
+         * halaman sesi dan memberi skor: kecocokan nama akun,
+         * sinyal avatar/agent/assistant, posisi header, bentuk
+         * persegi membulat, dan pengulangan gambar yang sama di
+         * pesan-pesan Muse. Kandidat yang sinyalnya akun user /
+         * pengaturan / logo diberi penalti besar. Hanya kandidat
+         * melewati ambang yang dikirim ke native; kalau ragu,
+         * foto lama dibiarkan.
+         *
+         * Isi gambar dibaca di halaman (fetch + FileReader) lalu
+         * dikirim base64 lewat MuseAccountBridge. Bila CORS
+         * menghalangi, URL-nya saja yang dikirim dan native yang
+         * mengunduh dari host yang dikenal. Pengecekan diulang
+         * berkala supaya perubahan avatar Muse ikut terambil
+         * tanpa user upload manual lagi.
+         */
+        private const val AVATAR_JS = """
+            (function() {
+              if (window.__museAvatarSync) {
+                if (window.__museSyncAvatar) window.__museSyncAvatar(false);
+                return;
+              }
+              window.__museAvatarSync = true;
+              var lastSent = '';
+              var sending = false;
+              function norm(s) {
+                return String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+              }
+              function accountNames() {
+                try {
+                  var raw = window.MuseAccountBridge.getAvatarNamesJson();
+                  var arr = JSON.parse(raw || '[]');
+                  var out = [];
+                  for (var i = 0; i < arr.length; i++) {
+                    var n = norm(arr[i]);
+                    if (n && out.indexOf(n) === -1) out.push(n);
+                  }
+                  return out;
+                } catch (e) { return ['muse']; }
+              }
+              function attr(el, name) {
+                try { return el.getAttribute(name) || ''; } catch (e) { return ''; }
+              }
+              function ownSignals(el) {
+                return norm([
+                  attr(el, 'alt'), attr(el, 'title'), attr(el, 'aria-label'),
+                  attr(el, 'data-testid'), el.id || '',
+                  typeof el.className === 'string' ? el.className : ''
+                ].join(' '));
+              }
+              function visibleRect(el) {
+                try {
+                  var r = el.getBoundingClientRect();
+                  if (!r || r.width < 18 || r.height < 18) return null;
+                  if (r.width > 240 || r.height > 240) return null;
+                  var ratio = r.width / r.height;
+                  if (ratio < 0.65 || ratio > 1.55) return null;
+                  var cs = getComputedStyle(el);
+                  if (!cs || cs.display === 'none' || cs.visibility === 'hidden' ||
+                      Number(cs.opacity || 1) === 0) return null;
+                  return r;
+                } catch (e) { return null; }
+              }
+              function backgroundUrl(el) {
+                try {
+                  var bg = getComputedStyle(el).backgroundImage || '';
+                  var m = bg.match(/url\(["']?([^"')]+)["']?\)/);
+                  return m ? m[1] : '';
+                } catch (e) { return ''; }
+              }
+              function candidateSrc(el) {
+                try {
+                  var tag = (el.tagName || '').toLowerCase();
+                  if (tag === 'img') return el.currentSrc || el.src || '';
+                  if (tag === 'video') return el.poster || '';
+                  return backgroundUrl(el);
+                } catch (e) { return ''; }
+              }
+              function ancestorInfo(el) {
+                var signals = '';
+                var text = '';
+                var inHeader = false;
+                var node = el;
+                for (var depth = 0; depth < 6 && node && node !== document.body; depth++) {
+                  node = node.parentElement;
+                  if (!node) break;
+                  var tag = (node.tagName || '').toLowerCase();
+                  var role = norm(attr(node, 'role'));
+                  if (tag === 'header' || tag === 'nav' || tag === 'aside' ||
+                      role === 'banner' || role === 'navigation') inHeader = true;
+                  signals += ' ' + ownSignals(node);
+                  if (depth < 3) {
+                    try {
+                      var tx = norm(node.innerText || node.textContent || '');
+                      if (tx && tx.length <= 240) text += ' ' + tx;
+                    } catch (e) {}
+                  }
+                }
+                return { signals: signals, text: text, inHeader: inHeader };
+              }
+              function scoreCandidate(el, src, counts, names) {
+                var r = visibleRect(el);
+                if (!r || !src) return -999;
+                var own = ownSignals(el);
+                var anc = ancestorInfo(el);
+                var all = own + ' ' + anc.signals;
+                var alt = norm(attr(el, 'alt') || attr(el, 'aria-label') || attr(el, 'title'));
+                var score = 0;
+                for (var i = 0; i < names.length; i++) {
+                  var name = names[i];
+                  if (!name) continue;
+                  if (alt === name) score += 90;
+                  else if (alt.indexOf(name) !== -1) score += 65;
+                  else if (anc.text.indexOf(name) !== -1) score += 35;
+                }
+                if (/(agent|assistant|muse)[-_ ]?avatar|avatar[-_ ]?(agent|assistant|muse)/.test(all)) score += 55;
+                else if (/avatar/.test(all)) score += 28;
+                if (/profile[-_ ]?(photo|picture|image)/.test(all)) score += 18;
+                if (anc.inHeader) score += 18;
+                if (r.top >= -20 && r.top < 190) score += 12;
+                var ratio = r.width / r.height;
+                if (ratio >= 0.85 && ratio <= 1.18) score += 10;
+                try {
+                  var radius = parseFloat(getComputedStyle(el).borderTopLeftRadius || '0');
+                  if (radius >= Math.min(r.width, r.height) * 0.35) score += 10;
+                } catch (e) {}
+                var repeated = counts[src] || 1;
+                if (repeated > 1) score += Math.min(24, (repeated - 1) * 8);
+                try {
+                  if (el.naturalWidth >= 256) score += 10;
+                  else if (el.naturalWidth >= 64) score += 6;
+                } catch (e) {}
+                if (/(user|owner|account|settings|logout|sign out|your profile|akun saya|pengaturan)/.test(own)) score -= 85;
+                if (/(logo|icon|favicon|sprite|emoji|sticker|badge)/.test(norm(src))) score -= 60;
+                try {
+                  var button = el.closest ? el.closest('button, a, [role="button"]') : null;
+                  if (button && /(account|profile|settings|logout|pengaturan|akun)/.test(ownSignals(button))) score -= 70;
+                } catch (e) {}
+                return score;
+              }
+              function collectBest() {
+                var selector = 'img, video[poster], [data-testid*="avatar" i], ' +
+                  '[class*="avatar" i], [aria-label*="avatar" i], ' +
+                  'header img, nav img, aside img';
+                var els = [];
+                try { els = document.querySelectorAll(selector); } catch (e) { return null; }
+                var seen = [];
+                var items = [];
+                var counts = {};
+                for (var i = 0; i < els.length; i++) {
+                  var el = els[i];
+                  if (seen.indexOf(el) !== -1) continue;
+                  seen.push(el);
+                  if (!visibleRect(el)) continue;
+                  var src = candidateSrc(el);
+                  if (!src || src.indexOf('data:image/svg') === 0) continue;
+                  try { src = new URL(src, location.href).href; } catch (e) {}
+                  counts[src] = (counts[src] || 0) + 1;
+                  items.push({ el: el, src: src });
+                }
+                var names = accountNames();
+                var best = null;
+                for (var j = 0; j < items.length; j++) {
+                  var score = scoreCandidate(items[j].el, items[j].src, counts, names);
+                  if (!best || score > best.score) {
+                    best = { src: items[j].src, score: score };
+                  }
+                }
+                return best && best.score >= 55 ? best : null;
+              }
+              function sendAvatar(src, force) {
+                if (!src || sending) return;
+                if (!force && src === lastSent) return;
+                sending = true;
+                lastSent = src;
+                function done() { sending = false; }
+                function sendUrl() {
+                  try { window.MuseAccountBridge.onAvatarUrl(src); } catch (e) {}
+                  done();
+                }
+                if (src.indexOf('data:image/') === 0) {
+                  var comma = src.indexOf(',');
+                  if (comma > 0 && src.indexOf(';base64') !== -1) {
+                    try {
+                      window.MuseAccountBridge.onAvatarDetected(
+                        src.slice(comma + 1), 'data-image');
+                    } catch (e) {}
+                    done();
+                    return;
+                  }
+                  sendUrl();
+                  return;
+                }
+                try {
+                  fetch(src, { credentials: 'include', cache: 'force-cache' })
+                    .then(function(res) {
+                      if (!res || !res.ok) throw new Error('fetch failed');
+                      return res.blob();
+                    })
+                    .then(function(blob) {
+                      if (!blob || blob.size <= 0 || blob.size > 5000000) {
+                        throw new Error('bad blob');
+                      }
+                      var reader = new FileReader();
+                      reader.onloadend = function() {
+                        try {
+                          var dataUrl = String(reader.result || '');
+                          var comma = dataUrl.indexOf(',');
+                          if (comma > 0) {
+                            window.MuseAccountBridge.onAvatarDetected(
+                              dataUrl.slice(comma + 1), src);
+                            done();
+                          } else {
+                            sendUrl();
+                          }
+                        } catch (e) { sendUrl(); }
+                      };
+                      reader.onerror = sendUrl;
+                      reader.readAsDataURL(blob);
+                    })
+                    .catch(sendUrl);
+                } catch (e) { sendUrl(); }
+              }
+              window.__museSyncAvatar = function(force) {
+                try {
+                  if (force) lastSent = '';
+                  var best = collectBest();
+                  if (best) sendAvatar(best.src, !!force);
+                } catch (e) {}
+              };
+              var delays = [800, 2000, 4500, 9000];
+              for (var d = 0; d < delays.length; d++) {
+                setTimeout(function() { window.__museSyncAvatar(false); }, delays[d]);
+              }
+              setInterval(function() { window.__museSyncAvatar(false); }, 30000);
+            })();
+        """
+
         /**
          * Pencari email (v0.7, mode "Ambil email"): regex alamat
          * email pertama yang masuk akal dari teks halaman pusat

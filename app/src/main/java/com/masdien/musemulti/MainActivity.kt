@@ -86,6 +86,9 @@ class MainActivity : AppCompatActivity() {
             pendingPhotoSlotId = null
             if (uri != null && slotId != null) {
                 if (saveAccountPhoto(slotId, uri)) {
+                    // Pilihan manual setelah v0.18 dihormati:
+                    // sinkronisasi avatar Muse tidak menimpanya.
+                    AccountPhotoStore.markManual(this, slotId)
                     Toast.makeText(this, "Foto akun diperbarui", Toast.LENGTH_SHORT).show()
                 } else {
                     Toast.makeText(this, "Gagal menyimpan foto", Toast.LENGTH_SHORT).show()
@@ -701,6 +704,9 @@ class MainActivity : AppCompatActivity() {
                         val file = accountPhotoFile(slotId)
                         file.parentFile?.mkdirs()
                         file.writeBytes(Base64.decode(photoB64, Base64.DEFAULT))
+                        // Foto hasil impor boleh diperbarui otomatis
+                        // dari avatar Muse saat sesi dibuka.
+                        AccountPhotoStore.clear(this, slotId)
                     } catch (_: Exception) {
                     }
                 }
@@ -1147,6 +1153,20 @@ class MainActivity : AppCompatActivity() {
             }
             topRow.addView(avatar)
             topRow.addView(nameView)
+            // Penanda belum dibaca di kartu ringkas (v0.18):
+            // terlihat tanpa membuka Detail, jadi jelas akun
+            // mana yang punya balasan menunggu.
+            if (stats.unread > 0) {
+                topRow.addView(
+                    makePill(
+                        "● ${stats.unread}",
+                        ContextCompat.getColor(this, R.color.accent_orange),
+                    ).apply {
+                        contentDescription =
+                            "$name punya ${stats.unread} balasan belum dibaca"
+                    },
+                )
+            }
             // Indikator persetujuan (v0.5): jam pasir kecil di
             // baris nama bila sesi akun ini terdeteksi sedang
             // menunggu persetujuan user (flag dari ApprovalStore,
@@ -1801,6 +1821,7 @@ class MainActivity : AppCompatActivity() {
             "Ubah nama",
             "Atur jabatan / divisi",
             "Pilih / ganti foto",
+            "Ambil foto Muse otomatis",
             "Ubah warna",
             "Hapus akun",
         )
@@ -1811,8 +1832,20 @@ class MainActivity : AppCompatActivity() {
                     0 -> showRenameDialog(slotId, name)
                     1 -> showRoleDialog(slotId, name)
                     2 -> pickAccountPhoto(slotId)
-                    3 -> showColorDialog(slotId, name)
-                    4 -> showDeleteDialog(slotId, name)
+                    3 -> {
+                        AccountPhotoStore.allowAutoSync(this, slotId)
+                        Toast.makeText(
+                            this,
+                            "Membuka sesi untuk mengambil foto $name",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                        val slot = AccountRegistry.slotById(slotId)
+                        if (slot != null) {
+                            openAccount(slot.activity, syncAvatar = true)
+                        }
+                    }
+                    4 -> showColorDialog(slotId, name)
+                    5 -> showDeleteDialog(slotId, name)
                 }
             }
             .show()
@@ -1920,6 +1953,7 @@ class MainActivity : AppCompatActivity() {
                 CookieStore.clear(this, slotId)
                 CookieImportStore.clear(this, slotId)
                 deleteAccountPhoto(slotId)
+                AccountPhotoStore.clear(this, slotId)
                 refresh()
                 Toast.makeText(this, "Akun $name dihapus", Toast.LENGTH_SHORT).show()
             }
@@ -1932,12 +1966,14 @@ class MainActivity : AppCompatActivity() {
         usage: Boolean = false,
         call: Boolean = false,
         fetchEmail: Boolean = false,
+        syncAvatar: Boolean = false,
     ) {
         val intent = Intent(this, activity).apply {
             addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
             if (usage) putExtra(MuseActivity.EXTRA_USAGE, true)
             if (call) putExtra(MuseActivity.EXTRA_CALL, true)
             if (fetchEmail) putExtra(MuseActivity.EXTRA_FETCH_EMAIL, true)
+            if (syncAvatar) putExtra(MuseActivity.EXTRA_SYNC_AVATAR, true)
         }
         startActivity(intent)
     }

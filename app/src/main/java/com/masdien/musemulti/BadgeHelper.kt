@@ -38,12 +38,19 @@ object BadgeHelper {
     private const val SUMMARY_NOTIFICATION_ID = 999
     const val GROUP_KEY = "muse_replies"
 
+    /** Akun tidak dibisukan yang punya balasan belum dibaca. */
+    private fun unreadAccounts(context: Context): List<Pair<String, Int>> =
+        AccountStore.load(context).mapNotNull { (slotId, name) ->
+            val s = DashboardStore.getStats(context, slotId)
+            if (s.muted || s.unread <= 0) null else name to s.unread
+        }.sortedWith(
+            compareByDescending<Pair<String, Int>> { it.second }
+                .thenBy { it.first.lowercase() },
+        )
+
     /** Total belum dibaca dari akun yang tidak dibisukan. */
     fun totalUnreadUnmuted(context: Context): Int =
-        AccountStore.load(context).sumOf { (slotId, _) ->
-            val s = DashboardStore.getStats(context, slotId)
-            if (s.muted) 0 else s.unread
-        }
+        unreadAccounts(context).sumOf { it.second }
 
     /**
      * Sinkronkan badge dengan total saat ini. Total 0 = cabut
@@ -55,7 +62,8 @@ object BadgeHelper {
      */
     fun syncBadge(context: Context) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val total = totalUnreadUnmuted(context)
+        val unreadAccounts = unreadAccounts(context)
+        val total = unreadAccounts.sumOf { it.second }
         if (total <= 0) {
             nm.cancel(SUMMARY_NOTIFICATION_ID)
             return
@@ -83,10 +91,31 @@ object BadgeHelper {
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        // Ringkasan menyebut SIAPA yang belum dibaca (v0.18),
+        // bukan hanya totalnya — user tidak perlu menebak akun
+        // mana yang harus dibuka dari angka "2 belum dibaca".
+        val namesText = unreadAccounts.joinToString(" • ") { (name, count) ->
+            "$name $count"
+        }
+        val title = if (unreadAccounts.size == 1) {
+            "${unreadAccounts[0].first} — ${unreadAccounts[0].second} belum dibaca"
+        } else {
+            "$total balasan belum dibaca"
+        }
+        val inbox = Notification.InboxStyle()
+            .setBigContentTitle("Eka Corp — belum dibaca")
+            .setSummaryText("$total balasan belum dibaca")
+        unreadAccounts.take(6).forEach { (name, count) ->
+            inbox.addLine("● $name — $count balasan belum dibaca")
+        }
+        if (unreadAccounts.size > 6) {
+            inbox.addLine("+${unreadAccounts.size - 6} akun lain")
+        }
         val notif = Notification.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("Muse Multi")
-            .setContentText("$total balasan belum dibaca")
+            .setContentTitle(title)
+            .setContentText(namesText)
+            .setStyle(inbox)
             .setNumber(total)
             .setBadgeIconType(Notification.BADGE_ICON_SMALL)
             .setGroup(GROUP_KEY)

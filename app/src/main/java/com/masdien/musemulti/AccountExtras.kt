@@ -106,6 +106,70 @@ object AccountEmailStore {
 }
 
 /**
+ * Sumber foto akun (v0.18). Foto lama yang belum punya metadata
+ * boleh diganti sinkronisasi otomatis dari avatar Muse di sesi.
+ * Foto yang dipilih manual SETELAH v0.18 dikunci sebagai pilihan
+ * user, jadi sinkronisasi otomatis tidak menimpanya sampai user
+ * memilih "Ambil foto Muse otomatis" di menu akun.
+ */
+object AccountPhotoStore {
+    private const val PREFS = "account_photo_meta"
+
+    private fun sourceKey(slotId: String) = "$slotId|source"
+    private fun autoKey(slotId: String) = "$slotId|auto_key"
+    private fun hashKey(slotId: String) = "$slotId|hash"
+
+    fun isManualLocked(context: Context, slotId: String): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(sourceKey(slotId), "") == "manual"
+
+    fun markManual(context: Context, slotId: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(sourceKey(slotId), "manual")
+            .remove(autoKey(slotId))
+            .remove(hashKey(slotId))
+            .apply()
+    }
+
+    fun autoSourceKey(context: Context, slotId: String): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(autoKey(slotId), "")
+            .orEmpty()
+
+    fun autoHash(context: Context, slotId: String): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(hashKey(slotId), "")
+            .orEmpty()
+
+    fun markAuto(
+        context: Context,
+        slotId: String,
+        sourceKey: String,
+        hash: String,
+    ) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(sourceKey(slotId), "auto")
+            .putString(autoKey(slotId), sourceKey)
+            .putString(hashKey(slotId), hash)
+            .apply()
+    }
+
+    /** Izinkan sinkronisasi otomatis lagi dan paksa ambil ulang. */
+    fun allowAutoSync(context: Context, slotId: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .remove(sourceKey(slotId))
+            .remove(autoKey(slotId))
+            .remove(hashKey(slotId))
+            .apply()
+    }
+
+    fun clear(context: Context, slotId: String) = allowAutoSync(context, slotId)
+}
+
+/**
  * Cookie mentah per akun per domain (v0.7, SharedPreferences
  * "account_cookies", key = "<slotId>|<domain>"). Ditulis oleh
  * proses sesi akun itu sendiri (pemilik CookieManager-nya) tiap
