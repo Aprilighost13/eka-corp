@@ -9,6 +9,9 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import java.nio.ByteBuffer
+import android.media.MediaMetadataRetriever
+import android.graphics.ImageDecoder
 import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
@@ -1584,10 +1587,22 @@ open class MuseActivity : AppCompatActivity() {
          * mengunci foto manual setelah v0.18. */
         @JavascriptInterface
         fun onAvatarDetected(base64: String, sourceKey: String) {
-            if (base64.length > 7_000_000) return
+            onAvatarMediaDetected(base64, sourceKey, "", false)
+        }
+
+        /** Avatar Muse (diam atau bergerak) dibaca halaman
+         * sebagai base64 + tipe MIME (v0.19). */
+        @JavascriptInterface
+        fun onAvatarMediaDetected(
+            base64: String,
+            sourceKey: String,
+            mimeType: String,
+            isDefault: Boolean,
+        ) {
+            if (base64.length > 14_000_000) return
             try {
                 val bytes = Base64.decode(base64, Base64.DEFAULT)
-                saveAutoAvatar(bytes, sourceKey)
+                saveAutoAvatar(bytes, sourceKey, mimeType, isDefault)
             } catch (_: Exception) {
                 // Best-effort: foto lama tetap dipakai.
             }
@@ -1599,6 +1614,11 @@ open class MuseActivity : AppCompatActivity() {
          * sesi akun ini bila ada. */
         @JavascriptInterface
         fun onAvatarUrl(url: String) {
+            onAvatarUrlChecked(url, false)
+        }
+
+        @JavascriptInterface
+        fun onAvatarUrlChecked(url: String, isDefault: Boolean) {
             val slotId = mySlotId() ?: return
             if (AccountPhotoStore.isManualLocked(this@MuseActivity, slotId)) return
             val photoFile = File(
@@ -1612,7 +1632,7 @@ open class MuseActivity : AppCompatActivity() {
             }
             Thread {
                 val bytes = downloadAvatarBytes(url) ?: return@Thread
-                saveAutoAvatar(bytes, url)
+                saveAutoAvatar(bytes, url, "", isDefault)
             }.start()
         }
 
@@ -1682,23 +1702,178 @@ open class MuseActivity : AppCompatActivity() {
         }
     }
 
+    /** Ekstensi avatar bergerak dari magic bytes/MIME, atau
+     * null bila ini gambar diam (v0.19). WebP hanya dianggap
+     * bergerak bila ada chunk ANIM. */
+    private fun detectAnimatedExt(bytes: ByteArray, mimeType: String): String? {
+        val mime = mimeType.lowercase()
+        fun ascii(start: Int, len: Int): String =
+            if (bytes.size >= start + len) {
+                String(bytes, start, len, Charsets.US_ASCII)
+            } else {
+                ""
+            }
+        return when {
+            ascii(0, 6).startsWith("GIF8") -> "gif"
+            ascii(0, 4) == "RIFF" && ascii(8, 4) == "WEBP" &&
+                String(bytes, Charsets.ISO_8859_1).contains("ANIM") -> "webp"
+            ascii(4, 4) == "ftyp" || mime.startsWith("video/mp4") -> "mp4"
+            bytes.size > 4 &&
+                bytes[0] == 0x1A.toByte() && bytes[1] == 0x45.toByte() &&
+                bytes[2] == 0xDF.toByte() && bytes[3] == 0xA3.toByte() -> "webm"
+            mime == "image/gif" -> "gif"
+            mime == "video/webm" -> "webm"
+            else -> null
+        }
+    }
+
+    /** Poster diam dari frame pertama avatar bergerak, untuk
+     * widget/pill yang tidak bisa memutar animasi. */
+    private fun animatedPosterBitmap(
+        bytes: ByteArray,
+        ext: String,
+        dir: File,
+        slotId: String,
+    ): Bitmap? {
+        return try {
+            if (ext == "gif" || ext == "webp") {
+                ImageDecoder.decodeBitmap(
+                    ImageDecoder.createSource(ByteBuffer.wrap(bytes)),
+                )
+            } else {
+                dir.mkdirs()
+                val tmp = File(dir, "$slotId.anim.$ext.tmp")
+                tmp.writeBytes(bytes)
+                try {
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        retriever.setDataSource(tmp.absolutePath)
+                        val duration = retriever.extractMetadata(
+                            MediaMetadataRetriever.METADATA_KEY_DURATION,
+                        )?.toLongOrNull() ?: 0L
+                        if (duration > 30_000L) return null
+                        retriever.getFrameAtTime(
+                            0,
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        )
+                    } finally {
+                        retriever.release()
+                    }
+                } finally {
+                    tmp.delete()
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Tulis bitmap sebagai poster JPEG maks 512px. */
+    private fun writePosterJpeg(bitmap: Bitmap, photoFile: File): Boolean {
+        val scale = minOf(
+            1f,
+            512f / maxOf(bitmap.width, bitmap.height).toFloat(),
+        )
+        val scaled = if (scale < 1f) {
+            Bitmap.createScaledBitmap(
+                bitmap,
+                (bitmap.width * scale).toInt().coerceAtLeast(1),
+                (bitmap.height * scale).toInt().coerceAtLeast(1),
+                true,
+            )
+        } else {
+            bitmap
+        }
+        val out = ByteArrayOutputStream()
+        if (!scaled.compress(Bitmap.CompressFormat.JPEG, 90, out)) return false
+        photoFile.parentFile?.mkdirs()
+        val tmp = File(photoFile.parentFile, photoFile.name + ".tmp")
+        tmp.writeBytes(out.toByteArray())
+        if (!tmp.renameTo(photoFile)) {
+            photoFile.writeBytes(out.toByteArray())
+            tmp.delete()
+        }
+        return true
+    }
+
     /** Simpan avatar Muse hasil sinkronisasi otomatis sebagai
-     * foto akun ini (v0.18). Gambar divalidasi, diperkecil maks
-     * 512px, ditulis atomik, dan hanya diganti bila isinya
-     * benar-benar berubah. Foto manual yang dikunci user tidak
-     * ditimpa. true bila file foto berubah. */
-    private fun saveAutoAvatar(bytes: ByteArray, sourceKey: String): Boolean {
+     * foto akun ini (v0.18, bergerak v0.19). Gambar divalidasi,
+     * diperkecil maks 512px, ditulis atomik, dan hanya diganti
+     * bila isinya benar-benar berubah. Avatar bergerak disimpan
+     * apa adanya untuk dashboard plus poster diam untuk
+     * widget/pill. Foto manual yang dikunci user tidak ditimpa.
+     * true bila file foto berubah. */
+    private fun saveAutoAvatar(
+        bytes: ByteArray,
+        sourceKey: String,
+        mimeType: String = "",
+        isDefault: Boolean = false,
+    ): Boolean {
         val slotId = mySlotId() ?: return false
-        if (bytes.isEmpty() || bytes.size > 5_000_000) return false
+        if (bytes.isEmpty() || bytes.size > 10_000_000) return false
         if (AccountPhotoStore.isManualLocked(this, slotId)) return false
-        val dir = File(filesDir, "account_photos")
-        val photoFile = File(dir, "$slotId.jpg")
+        val dir = AccountPhotoFiles.dir(this)
+        val photoFile = AccountPhotoFiles.staticFile(this, slotId)
+        // Last-good (saran NOVA, v0.19): sinkronisasi yang hanya
+        // menemukan gambar Muse default tidak boleh menimpa foto
+        // custom/bergerak yang sudah tersimpan.
+        if (isDefault &&
+            (photoFile.isFile ||
+                AccountPhotoFiles.animatedFile(this, slotId) != null)
+        ) {
+            return false
+        }
         if (sourceKey.isNotBlank() && photoFile.isFile &&
             AccountPhotoStore.autoSourceKey(this, slotId) == sourceKey
         ) {
             return false
         }
         return try {
+            val animExt = detectAnimatedExt(bytes, mimeType)
+            if (animExt != null) {
+                val hash = MessageDigest.getInstance("SHA-256")
+                    .digest(bytes)
+                    .joinToString("") { "%02x".format(it) }
+                val existingAnim = AccountPhotoFiles.animatedFile(this, slotId)
+                if (existingAnim != null &&
+                    AccountPhotoStore.autoHash(this, slotId) == hash
+                ) {
+                    AccountPhotoStore.markAuto(this, slotId, sourceKey, hash)
+                    return false
+                }
+                val poster = animatedPosterBitmap(bytes, animExt, dir, slotId)
+                    ?: return false
+                if (poster.width < 32 || poster.height < 32 ||
+                    poster.width > 4096 || poster.height > 4096
+                ) {
+                    return false
+                }
+                dir.mkdirs()
+                val animFile = AccountPhotoFiles.animatedFileFor(
+                    this,
+                    slotId,
+                    animExt,
+                )
+                val tmpAnim = File(dir, "$slotId.anim.$animExt.tmp")
+                tmpAnim.writeBytes(bytes)
+                if (!tmpAnim.renameTo(animFile)) {
+                    animFile.writeBytes(bytes)
+                    tmpAnim.delete()
+                }
+                AccountPhotoFiles.deleteAnimated(
+                    this,
+                    slotId,
+                    exceptExt = animExt,
+                )
+                if (!writePosterJpeg(poster, photoFile)) return false
+                AccountPhotoStore.markAuto(this, slotId, sourceKey, hash)
+                EkaWidget.notifyWidgetsChanged(this)
+                runOnUiThread {
+                    refreshSwitchPill()
+                    refreshBottomTabBar()
+                }
+                return true
+            }
             val bounds = BitmapFactory.Options().apply {
                 inJustDecodeBounds = true
             }
@@ -1753,6 +1928,7 @@ open class MuseActivity : AppCompatActivity() {
                 photoFile.writeBytes(jpeg)
                 tmp.delete()
             }
+            AccountPhotoFiles.deleteAnimated(this, slotId)
             AccountPhotoStore.markAuto(this, slotId, sourceKey, hash)
             EkaWidget.notifyWidgetsChanged(this)
             runOnUiThread {
@@ -1786,7 +1962,7 @@ open class MuseActivity : AppCompatActivity() {
             conn.connectTimeout = 10_000
             conn.readTimeout = 10_000
             conn.instanceFollowRedirects = true
-            conn.setRequestProperty("Accept", "image/*")
+            conn.setRequestProperty("Accept", "image/*,video/*")
             if (webUserAgent.isNotBlank()) {
                 conn.setRequestProperty("User-Agent", webUserAgent)
             }
@@ -1800,11 +1976,12 @@ open class MuseActivity : AppCompatActivity() {
             if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
             val type = conn.contentType.orEmpty().lowercase()
             if (type.isNotEmpty() && !type.startsWith("image/") &&
+                !type.startsWith("video/") &&
                 type != "application/octet-stream"
             ) {
                 return null
             }
-            if (conn.contentLength > 5_000_000) return null
+            if (conn.contentLength > 10_000_000) return null
             conn.inputStream.use { input ->
                 val out = ByteArrayOutputStream()
                 val buffer = ByteArray(16 * 1024)
@@ -1813,7 +1990,7 @@ open class MuseActivity : AppCompatActivity() {
                     val read = input.read(buffer)
                     if (read < 0) break
                     total += read
-                    if (total > 5_000_000) return null
+                    if (total > 10_000_000) return null
                     out.write(buffer, 0, read)
                 }
                 out.toByteArray()
@@ -3419,7 +3596,17 @@ open class MuseActivity : AppCompatActivity() {
                 try {
                   var tag = (el.tagName || '').toLowerCase();
                   if (tag === 'img') return el.currentSrc || el.src || '';
-                  if (tag === 'video') return el.poster || '';
+                  if (tag === 'video') {
+                    // Avatar bergerak: utamakan berkas videonya,
+                    // bukan poster diamnya (v0.19).
+                    if (el.currentSrc) return el.currentSrc;
+                    if (el.src) return el.src;
+                    try {
+                      var source = el.querySelector('source[src]');
+                      if (source && source.src) return source.src;
+                    } catch (e) {}
+                    return el.poster || '';
+                  }
                   return backgroundUrl(el);
                 } catch (e) { return ''; }
               }
@@ -3477,6 +3664,16 @@ open class MuseActivity : AppCompatActivity() {
                   if (el.naturalWidth >= 256) score += 10;
                   else if (el.naturalWidth >= 64) score += 6;
                 } catch (e) {}
+                // Avatar bergerak harus menang atas gambar diam,
+                // dan gambar Muse default/Jolly jangan mengalahkan
+                // profil bergerak asli akun ini (v0.19).
+                var tagName = (el.tagName || '').toLowerCase();
+                var srcNorm = norm(src);
+                if (tagName === 'video') score += 80;
+                if (/\.(gif|mp4|webm)(\?|#|$)/.test(srcNorm)) score += 45;
+                else if (/\.webp(\?|#|$)/.test(srcNorm)) score += 25;
+                el.__museAvatarDefault = /(jolly|default[-_ ]?avatar|avatar[-_ ]?default|muse[-_ ]?default|default[-_ ]?muse)/.test(own + ' ' + srcNorm);
+                if (el.__museAvatarDefault) score -= 60;
                 if (/(user|owner|account|settings|logout|sign out|your profile|akun saya|pengaturan)/.test(own)) score -= 85;
                 if (/(logo|icon|favicon|sprite|emoji|sticker|badge)/.test(norm(src))) score -= 60;
                 try {
@@ -3486,7 +3683,7 @@ open class MuseActivity : AppCompatActivity() {
                 return score;
               }
               function collectBest() {
-                var selector = 'img, video[poster], [data-testid*="avatar" i], ' +
+                var selector = 'img, video, [data-testid*="avatar" i], ' +
                   '[class*="avatar" i], [aria-label*="avatar" i], ' +
                   'header img, nav img, aside img';
                 var els = [];
@@ -3510,27 +3707,33 @@ open class MuseActivity : AppCompatActivity() {
                 for (var j = 0; j < items.length; j++) {
                   var score = scoreCandidate(items[j].el, items[j].src, counts, names);
                   if (!best || score > best.score) {
-                    best = { src: items[j].src, score: score };
+                    best = {
+                      src: items[j].src,
+                      score: score,
+                      isDefault: !!items[j].el.__museAvatarDefault
+                    };
                   }
                 }
                 return best && best.score >= 55 ? best : null;
               }
-              function sendAvatar(src, force) {
+              function sendAvatar(src, force, isDefault) {
                 if (!src || sending) return;
                 if (!force && src === lastSent) return;
                 sending = true;
                 lastSent = src;
                 function done() { sending = false; }
                 function sendUrl() {
-                  try { window.MuseAccountBridge.onAvatarUrl(src); } catch (e) {}
+                  try { window.MuseAccountBridge.onAvatarUrlChecked(src, !!isDefault); } catch (e) {}
                   done();
                 }
-                if (src.indexOf('data:image/') === 0) {
+                if (src.indexOf('data:image/') === 0 ||
+                    src.indexOf('data:video/') === 0) {
                   var comma = src.indexOf(',');
                   if (comma > 0 && src.indexOf(';base64') !== -1) {
                     try {
-                      window.MuseAccountBridge.onAvatarDetected(
-                        src.slice(comma + 1), 'data-image');
+                      var mime = src.slice(5, src.indexOf(';'));
+                      window.MuseAccountBridge.onAvatarMediaDetected(
+                        src.slice(comma + 1), 'data-media', mime, !!isDefault);
                     } catch (e) {}
                     done();
                     return;
@@ -3545,7 +3748,7 @@ open class MuseActivity : AppCompatActivity() {
                       return res.blob();
                     })
                     .then(function(blob) {
-                      if (!blob || blob.size <= 0 || blob.size > 5000000) {
+                      if (!blob || blob.size <= 0 || blob.size > 10000000) {
                         throw new Error('bad blob');
                       }
                       var reader = new FileReader();
@@ -3554,8 +3757,8 @@ open class MuseActivity : AppCompatActivity() {
                           var dataUrl = String(reader.result || '');
                           var comma = dataUrl.indexOf(',');
                           if (comma > 0) {
-                            window.MuseAccountBridge.onAvatarDetected(
-                              dataUrl.slice(comma + 1), src);
+                            window.MuseAccountBridge.onAvatarMediaDetected(
+                              dataUrl.slice(comma + 1), src, blob.type || '', !!isDefault);
                             done();
                           } else {
                             sendUrl();
@@ -3572,7 +3775,7 @@ open class MuseActivity : AppCompatActivity() {
                 try {
                   if (force) lastSent = '';
                   var best = collectBest();
-                  if (best) sendAvatar(best.src, !!force);
+                  if (best) sendAvatar(best.src, !!force, best.isDefault);
                 } catch (e) {}
               };
               var delays = [800, 2000, 4500, 9000];

@@ -7,6 +7,13 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.net.Uri
 import android.graphics.BitmapFactory
+import android.view.TextureView
+import android.view.Surface
+import android.media.MediaPlayer
+import android.graphics.drawable.AnimatedImageDrawable
+import android.graphics.SurfaceTexture
+import android.graphics.Matrix
+import android.graphics.ImageDecoder
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Typeface
@@ -644,6 +651,16 @@ class MainActivity : AppCompatActivity() {
                     Base64.encodeToString(photoFile.readBytes(), Base64.NO_WRAP),
                 )
             }
+            // Avatar bergerak ikut dicadangkan (v0.19); aplikasi
+            // lama mengabaikan field ini.
+            val animFile = AccountPhotoFiles.animatedFile(this, slotId)
+            if (animFile != null) {
+                obj.put(
+                    "photoAnim",
+                    Base64.encodeToString(animFile.readBytes(), Base64.NO_WRAP),
+                )
+                obj.put("photoAnimExt", animFile.extension.lowercase())
+            }
             val cookies = JSONObject()
             for ((domain, cookie) in CookieStore.allForSlot(this, slotId)) {
                 cookies.put(domain, cookie)
@@ -706,6 +723,30 @@ class MainActivity : AppCompatActivity() {
                         file.writeBytes(Base64.decode(photoB64, Base64.DEFAULT))
                         // Foto hasil impor boleh diperbarui otomatis
                         // dari avatar Muse saat sesi dibuka.
+                        AccountPhotoStore.clear(this, slotId)
+                    } catch (_: Exception) {
+                    }
+                }
+                val photoAnimB64 = obj.optString("photoAnim")
+                val photoAnimExt = obj.optString("photoAnimExt").lowercase()
+                if (photoAnimB64.isNotBlank() &&
+                    photoAnimExt in AccountPhotoFiles.ANIMATED_EXTENSIONS
+                ) {
+                    try {
+                        val animFile = AccountPhotoFiles.animatedFileFor(
+                            this,
+                            slotId,
+                            photoAnimExt,
+                        )
+                        animFile.parentFile?.mkdirs()
+                        animFile.writeBytes(
+                            Base64.decode(photoAnimB64, Base64.DEFAULT),
+                        )
+                        AccountPhotoFiles.deleteAnimated(
+                            this,
+                            slotId,
+                            exceptExt = photoAnimExt,
+                        )
                         AccountPhotoStore.clear(this, slotId)
                     } catch (_: Exception) {
                     }
@@ -1669,16 +1710,47 @@ class MainActivity : AppCompatActivity() {
 
     /** File foto satu akun di internal storage (Eka Corp). */
     private fun accountPhotoFile(slotId: String): File =
-        File(File(filesDir, "account_photos"), "$slotId.jpg")
+        AccountPhotoFiles.staticFile(this, slotId)
 
-    /** Salin foto yang dipilih ke internal storage. true bila berhasil. */
+    /** Salin foto yang dipilih ke internal storage. GIF/WebP
+     * bergerak disimpan sebagai avatar animasi (v0.19) plus
+     * poster diam untuk widget/pill. true bila berhasil. */
     private fun saveAccountPhoto(slotId: String, uri: Uri): Boolean {
         return try {
+            val input = contentResolver.openInputStream(uri) ?: return false
+            val bytes = input.use { it.readBytes() }
+            if (bytes.isEmpty() || bytes.size > 10_000_000) return false
             val file = accountPhotoFile(slotId)
             file.parentFile?.mkdirs()
-            val input = contentResolver.openInputStream(uri) ?: return false
-            input.use { stream ->
-                FileOutputStream(file).use { out -> stream.copyTo(out) }
+            val ext = when {
+                bytes.size > 6 &&
+                    String(bytes, 0, 6, Charsets.US_ASCII).startsWith("GIF8") -> "gif"
+                bytes.size > 12 &&
+                    String(bytes, 0, 4, Charsets.US_ASCII) == "RIFF" &&
+                    String(bytes, 8, 4, Charsets.US_ASCII) == "WEBP" &&
+                    String(bytes, Charsets.ISO_8859_1).contains("ANIM") -> "webp"
+                else -> null
+            }
+            if (ext != null) {
+                val animFile = AccountPhotoFiles.animatedFileFor(this, slotId, ext)
+                animFile.writeBytes(bytes)
+                AccountPhotoFiles.deleteAnimated(this, slotId, exceptExt = ext)
+                // Poster diam dari frame pertama.
+                val poster = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                if (poster != null) {
+                    FileOutputStream(file).use { out ->
+                        poster.compress(
+                            android.graphics.Bitmap.CompressFormat.JPEG,
+                            90,
+                            out,
+                        )
+                    }
+                } else {
+                    file.writeBytes(bytes)
+                }
+            } else {
+                AccountPhotoFiles.deleteAnimated(this, slotId)
+                file.writeBytes(bytes)
             }
             file.isFile && file.length() > 0
         } catch (_: Exception) {
@@ -1688,11 +1760,7 @@ class MainActivity : AppCompatActivity() {
 
     /** Hapus file foto satu akun (dipanggil saat akun dihapus). */
     private fun deleteAccountPhoto(slotId: String) {
-        try {
-            accountPhotoFile(slotId).delete()
-        } catch (_: Exception) {
-            // Abaikan — akunnya sendiri sudah terhapus dari daftar.
-        }
+        AccountPhotoFiles.deleteAll(this, slotId)
     }
 
     /** Buka pemilih foto untuk satu akun. */
@@ -1707,11 +1775,154 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * Avatar bergerak kartu dashboard (v0.19): GIF/WebP animasi
+     * lewat AnimatedImageDrawable, MP4/WebM lewat TextureView +
+     * MediaPlayer bisu berulang. Player dilepas saat view lepas
+     * dari layar supaya dashboard panjang tidak menumpuk player.
+     * null bila file tidak bisa diputar (fallback poster diam).
+     */
+    private fun makeAnimatedAvatar(
+        animFile: File,
+        name: String,
+        avatarColor: Int,
+    ): View? {
+        val ext = animFile.extension.lowercase()
+        return try {
+            if (ext == "gif" || ext == "webp") {
+                val drawable = ImageDecoder.decodeDrawable(
+                    ImageDecoder.createSource(animFile),
+                )
+                ImageView(this).apply {
+                    setImageDrawable(drawable)
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    contentDescription = name
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(avatarColor)
+                    }
+                    clipToOutline = true
+                    layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+                    if (drawable is AnimatedImageDrawable) {
+                        drawable.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
+                        drawable.start()
+                    }
+                }
+            } else {
+                var player: MediaPlayer? = null
+                TextureView(this).apply {
+                    contentDescription = name
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(avatarColor)
+                    }
+                    outlineProvider = object : ViewOutlineProvider() {
+                        override fun getOutline(view: View, outline: Outline) {
+                            outline.setOval(0, 0, view.width, view.height)
+                        }
+                    }
+                    clipToOutline = true
+                    layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                        override fun onSurfaceTextureAvailable(
+                            surface: SurfaceTexture,
+                            width: Int,
+                            height: Int,
+                        ) {
+                            try {
+                                player?.release()
+                                player = MediaPlayer().apply {
+                                    setDataSource(animFile.absolutePath)
+                                    setSurface(Surface(surface))
+                                    isLooping = true
+                                    setVolume(0f, 0f)
+                                    setOnPreparedListener { mp ->
+                                        // Center-crop: skala sisi yang
+                                        // kurang supaya tidak gepeng.
+                                        val vw = mp.videoWidth.toFloat()
+                                        val vh = mp.videoHeight.toFloat()
+                                        if (vw > 0 && vh > 0 && width > 0 && height > 0) {
+                                            val videoAspect = vw / vh
+                                            val viewAspect = width.toFloat() / height
+                                            val matrix = Matrix()
+                                            if (videoAspect > viewAspect) {
+                                                matrix.setScale(
+                                                    videoAspect / viewAspect,
+                                                    1f,
+                                                    width / 2f,
+                                                    height / 2f,
+                                                )
+                                            } else if (videoAspect < viewAspect) {
+                                                matrix.setScale(
+                                                    1f,
+                                                    viewAspect / videoAspect,
+                                                    width / 2f,
+                                                    height / 2f,
+                                                )
+                                            }
+                                            setTransform(matrix)
+                                        }
+                                        mp.start()
+                                    }
+                                    prepareAsync()
+                                }
+                            } catch (_: Exception) {
+                            }
+                        }
+
+                        override fun onSurfaceTextureSizeChanged(
+                            surface: SurfaceTexture,
+                            width: Int,
+                            height: Int,
+                        ) {
+                        }
+
+                        override fun onSurfaceTextureDestroyed(
+                            surface: SurfaceTexture,
+                        ): Boolean {
+                            try {
+                                player?.release()
+                            } catch (_: Exception) {
+                            }
+                            player = null
+                            return true
+                        }
+
+                        override fun onSurfaceTextureUpdated(
+                            surface: SurfaceTexture,
+                        ) {
+                        }
+                    }
+                    addOnAttachStateChangeListener(
+                        object : View.OnAttachStateChangeListener {
+                            override fun onViewAttachedToWindow(view: View) {}
+                            override fun onViewDetachedFromWindow(view: View) {
+                                try {
+                                    player?.release()
+                                } catch (_: Exception) {
+                                }
+                                player = null
+                            }
+                        },
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
      * Avatar kartu akun (Eka Corp): foto akun berbentuk lingkaran
      * bila file fotonya ada dan bisa dibaca; kalau tidak, avatar
      * huruf berwarna seperti sebelumnya.
      */
     private fun makeAccountAvatar(slotId: String, name: String, avatarColor: Int): View {
+        // Avatar bergerak (v0.19) diputar langsung di kartu
+        // dashboard; poster diam di bawahnya jadi fallback.
+        val animFile = AccountPhotoFiles.animatedFile(this, slotId)
+        if (animFile != null) {
+            makeAnimatedAvatar(animFile, name, avatarColor)?.let { return it }
+        }
         val photoFile = accountPhotoFile(slotId)
         val bitmap = if (photoFile.isFile) {
             try {

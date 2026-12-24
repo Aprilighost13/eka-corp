@@ -1,6 +1,7 @@
 package com.masdien.musemulti
 
 import android.content.Context
+import java.io.File
 
 /**
  * Penyimpanan tambahan per akun (v0.4), SENGAJA terpisah dari
@@ -102,6 +103,47 @@ object AccountEmailStore {
             .edit()
             .remove(slotId)
             .apply()
+    }
+}
+
+/**
+ * File foto akun (v0.19): foto diam selalu <slot>.jpg (dipakai
+ * widget/pill sebagai poster), sedangkan avatar bergerak disimpan
+ * terpisah sebagai <slot>.anim.gif/.webp/.mp4/.webm dan diputar
+ * di dashboard. Satu akun hanya punya satu file bergerak.
+ */
+object AccountPhotoFiles {
+    val ANIMATED_EXTENSIONS = listOf("gif", "webp", "mp4", "webm")
+
+    fun dir(context: Context): File = File(context.filesDir, "account_photos")
+
+    fun staticFile(context: Context, slotId: String): File =
+        File(dir(context), "$slotId.jpg")
+
+    fun animatedFileFor(context: Context, slotId: String, ext: String): File =
+        File(dir(context), "$slotId.anim.$ext")
+
+    fun animatedFile(context: Context, slotId: String): File? =
+        ANIMATED_EXTENSIONS
+            .map { animatedFileFor(context, slotId, it) }
+            .firstOrNull { it.isFile && it.length() > 0 }
+
+    fun deleteAnimated(context: Context, slotId: String, exceptExt: String? = null) {
+        for (ext in ANIMATED_EXTENSIONS) {
+            if (ext == exceptExt) continue
+            try {
+                animatedFileFor(context, slotId, ext).delete()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun deleteAll(context: Context, slotId: String) {
+        try {
+            staticFile(context, slotId).delete()
+        } catch (_: Exception) {
+        }
+        deleteAnimated(context, slotId)
     }
 }
 
